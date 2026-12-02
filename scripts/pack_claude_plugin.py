@@ -10,6 +10,7 @@ import sys
 import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+BRIDGE_PACKAGE = REPO_ROOT / "server" / "bridge"
 
 PLUGIN_FILES: tuple[str, ...] = (
     ".claude-plugin/plugin.json",
@@ -18,9 +19,14 @@ PLUGIN_FILES: tuple[str, ...] = (
     "assets/logo-96.png",
     "claude/agents/codex-worker.md",
     "server/codex_mcp_server.py",
+    "server/bridge/__init__.py",
     "skills/codex-delegate/SKILL.md",
     "skills/codex-delegate/references/playbook.md",
     "LICENSE",
+) + tuple(
+    path.relative_to(REPO_ROOT).as_posix()
+    for path in sorted(BRIDGE_PACKAGE.rglob("*.py"))
+    if path.is_file() and path != BRIDGE_PACKAGE / "__init__.py" and "__pycache__" not in path.parts
 )
 
 

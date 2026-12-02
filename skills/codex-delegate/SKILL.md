@@ -1,20 +1,21 @@
 ---
 name: codex-delegate
 description: >-
-  Delegate verification, code review, or bounded subtasks to OpenAI Codex CLI
-  GPT models (such as gpt-6.2-sol and gpt-6.2-astra) via the codex-bridge
-  MCP server, with live account quota and reset-time-aware task routing.
+  Delegate verification, code review, or bounded subtasks to local coding CLIs
+  via codex-bridge MCP tools or shell mode, with live quota routing for Codex.
 ---
 
 # Codex GPT Delegation & Verification
 
-Use this skill whenever you want a **second opinion from a GPT model**, need **cross-model verification** of code/plans/diffs, or want to **offload a bounded subtask** to Codex CLI.
+Use this skill for a second opinion, cross-model verification, or a bounded subtask. Codex is the default. Call `codex_list_providers` or `cli providers` to discover `claude`, `antigravity`, `cursor`, `grok`, and custom IDs loaded from `CODEX_BRIDGE_PROVIDERS_FILE`. Select an available provider using MCP `provider` or CLI `--provider <name>` on quota, models, exec, and review. Use the same provider when resuming a session.
 
 > **Tool-naming note**: Skills always refer to bare MCP tool names (`codex_exec`, `codex_review`, etc.). Clients may expose prefixed names based on how the server is registered (for example, `mcp__plugin_codex-bridge_codex-bridge__<tool>` when installed as a native Claude plugin, `mcp__codex-bridge__<tool>` for direct DSH/`claude mcp add` registration, or `mcp__codex_bridge__<tool>` in WorkBuddy). In Antigravity, the plugin server is mounted as `ServerName: "codex-bridge_codex-bridge"` (via `call_mcp_tool`) and provides the `codex_worker` subagent.
 
-## 1. Always Check Quota & Reset Time First
+## 1. Check Codex Quota & Reset Time
 
-Before dispatching a non-trivial Codex task, call `codex_quota_status`:
+Before dispatching a non-trivial Codex task, call `codex_quota_status`. When working through CLI mode, run `python -u "<plugin_or_repo_root>/server/codex_mcp_server.py" cli quota` for the same quota and reset-time guidance.
+
+For another provider, use the capabilities and sandbox policy from provider discovery. Quota and model calls can return `source: "provider-unsupported"`.
 
 - **5-hour primary window (`primary5hWindow`)** and **7-day secondary window (`secondary7dWindow`)** report `usedPercent`, `remainingPercent`, `resetsAtLocal`, and `minutesUntilReset` (single-window plans without a 5h limit, such as weekly-only Pro plans, automatically normalize into `secondary7dWindow`).
 - **`pacingMetrics`** computes `surplusRatio = remainingPercent / remainingWindowTimePercent`. A ratio `> 1.0` means your remaining quota outpaces the remaining time before reset.
@@ -33,10 +34,12 @@ Before dispatching a non-trivial Codex task, call `codex_quota_status`:
 | `exhausted` | < 3% remaining or blocked | None | **Wait for reset**: report `resetsAtLocal` to the user and verify locally (or ask if they want to use a reset credit). |
 | `unknown` | Live rate-limit windows unavailable | `gpt-6.2-sol` (`low`) | Proceed conservatively with small checks until quota status is confirmed. |
 
-If you are unsure which model slugs are currently enabled on the user's account, call `codex_list_models`.
+If you are unsure which model slugs are currently enabled on the user's account, call `codex_list_models` or run the CLI `models` subcommand.
 When reporting quota status to the user, share only `tier`, remaining percentages, and reset times—do not echo personal account identifiers.
 
-## 2. Choose the Right Tool
+## 2. Path A — MCP Tools (Cross-Host Default)
+
+The seven MCP tools are the cross-host default. The examples below use Codex. Apply the selected provider's capabilities and sandbox policy when adapting them.
 
 1. **Git diff / repository review (`codex_review`)**:
    - Runs strictly in `read-only` mode against `cwd` (supports optional `profile`).
@@ -58,9 +61,21 @@ When reporting quota status to the user, share only `tier`, remaining percentage
      - Watch `elapsedSeconds`, `idleSeconds`, `agentMessagesCount`, and `toolCallsCount` in `codex_job_status`. If a job has made progress (`agentMessagesCount > 0` or `toolCallsCount > 0`) and is stalling or taking too long, call `codex_job_cancel(job_id=...)` yourself (and poll `codex_job_status` if it returns `cancelling`): once terminal status settles, all captured `result.agentMessages` and recent `result.activityLog` are returned directly (no log-file hunting needed). For **resumable `codex_exec` jobs** (`resumable: true` with a `sessionId`), you can immediately call `codex_exec(session_id=..., reasoning_effort="low", prompt="Do not run any new tools or searches; output all verified findings so far.")` to harvest a structured wrap-up without re-running work (`codex_review` runs `--ephemeral` and cannot be resumed). Canceling immediately after launch while counts are still `0` leaves nothing to harvest.
    - **Antigravity-only (`codex_worker` subagent)**: For heavy `gpt-6.2-astra` or multi-job workflows in Antigravity, prefer invoking `codex_worker` via `invoke_subagent` so polling stays out of the main conversation context.
 
-## 3. Verification & Performance Best Practices
+## 3. Path B — Native Background Shell / CLI Mode
+
+Run `python -u "<plugin_or_repo_root>/server/codex_mcp_server.py" cli <subcommand>` directly with Python and the local Codex CLI. The bridge requires no additional packages. For long `exec` or `review` runs, use the host's native background shell with completion notifications enabled, such as Antigravity `run_command`, Claude Code `Bash(run_in_background: true)`, or a DSH background shell. The host notifies the main agent on completion with zero polling. The MCP per-call deadline, including Antigravity's 180s default, does not apply to the shell process. The Codex execution timeout still applies.
+
+- `exec` takes exactly one of `--prompt`, `--prompt-file` (UTF-8), or `--prompt-stdin`. It defaults to read-only and persists sessions unless you pass `--ephemeral`. Save `sessionId` from the JSON output and pass `--session-id` with the same `--cwd` and `--sandbox` to resume.
+- `review` requires `--cwd` and runs read-only. It defaults to uncommitted changes and accepts `--base` or `--commit` for another diff scope, plus optional `--focus` or `--focus-file` (UTF-8).
+- `quota` and `models` print JSON. Pass `--include-hidden` to `models` to include hidden models. Both `exec` and `review` also print JSON by default and accept `--raw` to print only the response text on success.
+
+## 4. Path C — MCP `2025-11-25` Tasks
+
+Use this path when the client negotiates `2025-11-25` and natively supports protocol-level Tasks. Look for `capabilities.tasks` and `execution.taskSupport: "optional"` on `codex_exec` and `codex_review`. Add `task: {}` to the `tools/call` parameters alongside `name` and `arguments`. Collect the result with `tasks/result` using the returned `taskId`. The protocol also provides `tasks/get`, `tasks/list`, `tasks/cancel`, and terminal `notifications/tasks/status`. Ordinary tool calls and the Path A background workflow remain available.
+
+## 5. Verification & Performance Best Practices
 
 - **Split large multi-file audits into bounded batches**: Avoid sending 20+ files to a single `codex_exec` call. Split into parallel batches of ~5–10 files via `background: true` jobs (or parallel `codex_worker` subagents in Antigravity).
 - **Windows tip — minimize sequential shell calls**: On Windows, each shell invocation inside Codex can incur PowerShell `$PROFILE` startup overhead. When asking Codex to inspect multiple files on Windows, instruct it to batch reads/searches in a single command (e.g. `rg` or one `python` script) rather than reading files one-by-one.
 - **Give concrete acceptance criteria**: Supply exact file paths, reproduction steps, or diff scope, and verify any reported findings before reporting them as fixed.
-- **Concrete call payloads**: See [Agent Playbook](./references/playbook.md) for copy-ready JSON argument examples (`background: true`, `session_id`, `codex_review`, and polling).
+- See the Agent Playbook for copy-ready MCP arguments, CLI commands, and a Tasks request. [Agent Playbook](./references/playbook.md)

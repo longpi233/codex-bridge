@@ -110,10 +110,14 @@
               }
             })();
             if (!le) return {};
-            const trusted = le.getFrom("CODEX_BIN", ["process", "user-env"])?.value;
-            const anyVal = le.get("CODEX_BIN")?.value;
-            if (!trusted && anyVal) return { CODEX_BIN: "" };
-            return {};
+            const keys = [
+              "CODEX_BIN", "CLAUDE_BIN", "ANTIGRAVITY_BIN", "AGY_BIN",
+              "CURSOR_AGENT_BIN", "GROK_BIN", "CODEX_BRIDGE_PROVIDERS_FILE",
+            ];
+            return Object.fromEntries(keys.flatMap((key) =>
+              le.get(key) != null && le.getFrom(key, ["process", "user-env"]) == null
+                ? [[key, ""]] : []
+            ));
           })()
         args: !!js >
           (() => {

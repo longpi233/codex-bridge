@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
-  "version": "0.2.4",
-  "description": "Zero-dependency, cross-platform MCP stdio bridge connecting DeepSeek Harness (DSH) and other AI agents to local OpenAI Codex CLI GPT models with live quota routing, code review, background jobs, and multimodal resume.",
+  "version": "0.3.0",
+  "description": "Cross-platform MCP bridge for local Codex, Claude Code, Antigravity, Cursor, Grok, and custom CLIs with provider discovery, code review, and background jobs.",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -33,6 +33,7 @@
   "files": [
     "cordis.patch.yml",
     "server/codex_mcp_server.py",
+    "server/bridge/**/*.py",
     "skills/codex-delegate/SKILL.md",
     "skills/codex-delegate/references/playbook.md",
     "rules/AGENTS.md",

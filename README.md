@@ -12,11 +12,7 @@
   <code>Python 3.10+</code> · <code>Zero Dependencies</code> · <code>MCP stdio</code> · <code>Windows / macOS / Linux</code> · <code>MIT License</code>
 </p>
 
-> **Tired of GPT's defensive lecturing, robotic hedging, and refusal-flavored walls of text? Had enough of arguing with GPT just to get a straight answer?**
->
-> Put an MCP bridge in between: let **Gemini**, **Claude**, or whichever main coding agent you already love handle the conversation under the hood. You keep all of GPT's heavy-duty reasoning and code-review horsepower — while your main agent manages the back-and-forth, filters the attitude, and translates every finding back to you in plain human language.
-
-**`codex-bridge`** is a lightweight, zero-dependency **MCP server** and **native plugin** (for **Antigravity**, **Claude Code / Claude Desktop**, and **DeepSeek Harness**) that lets your favorite AI coding agent delegate tasks and code reviews to your local **OpenAI Codex CLI** (`codex`).
+**`codex-bridge`** is a zero-dependency MCP server and command-line bridge for delegating tasks and code reviews to local coding agents. It defaults to OpenAI Codex and also supports Claude Code, Antigravity, Cursor Agent, Grok, and custom CLI adapters.
 
 ---
 
@@ -24,9 +20,11 @@
 
 - [Why Use codex-bridge](#why-use-codex-bridge)
 - [Available Tools](#available-tools)
+- [Providers](#providers)
 - [Prerequisites](#prerequisites)
 - [Installation and Setup](#installation-and-setup)
 - [Quick Start](#quick-start)
+- [CLI Usage](#cli-usage)
 - [Environment Variables](#environment-variables)
 - [Troubleshooting](#troubleshooting)
 - [Running Tests](#running-tests)
@@ -37,7 +35,9 @@
 ## Why Use codex-bridge
 
 - **Smart Quota and Reset-Time Routing**: Your main agent can query live 5-hour and 7-day Codex limits (`codex_quota_status`) before delegating, knowing when to go all-in with `gpt-6.2-astra` and when to conserve quota.
-- **No Client Timeouts on Deep Audits**: Supports asynchronous background execution (`background: true`) for long analyses and large git diff reviews, collecting results cleanly via `codex_job_status`.
+- **Background MCP Jobs** run long analyses and reviews with `background: true` and collect results with `codex_job_status`.
+- **Native Background Shell** runs the bridge CLI outside the MCP call deadline, with completion notifications and zero polling in hosts that provide them.
+- **MCP `2025-11-25` Tasks** let compatible clients run `codex_exec` and `codex_review` as protocol-level tasks and collect their results asynchronously.
 - **Multi-Turn Context Continuity**: Preserves Codex sessions across follow-up turns so you can review, fix, and re-verify without starting from scratch.
 - **Multimodal and Config Profiles**: Attach local screenshots to prompts (`images`) or reuse your existing `~/.codex` config profiles (`profile`).
 - **Zero Dependencies, Cross-Platform**: Built purely on the Python 3.10+ standard library and works out of the box on Windows, macOS, and Linux.
@@ -46,25 +46,56 @@
 
 | Tool | What It Does |
 | :--- | :--- |
-| `codex_quota_status` | Checks live 5-hour / 7-day Codex quota, reset times, and recommends a model and reasoning effort. |
-| `codex_list_models` | Lists the GPT models available on your Codex account along with supported reasoning efforts. |
-| `codex_exec` | Runs non-interactive prompts, audits, or bounded subtasks with configurable sandbox, images, profiles, session resume, and background execution. |
+| `codex_list_providers` | Lists registered providers, executable availability, capabilities, and sandbox policy. |
+| `codex_quota_status` | Checks Codex quota and reset times and recommends a model and reasoning effort. |
+| `codex_list_models` | Lists models for Codex or Antigravity. |
+| `codex_exec` | Runs non-interactive prompts with provider-specific options and optional background execution. |
 | `codex_review` | Runs read-only git code reviews on uncommitted changes, branch diffs, specific commits, or custom focus areas. |
 | `codex_job_status` | Monitors and collects results from background jobs and lists active resumable sessions. |
 | `codex_job_cancel` | Cleanly cancels queued or running background jobs and terminates their child processes. |
+
+## Providers
+
+Set `provider` on `codex_quota_status`, `codex_list_models`, `codex_exec`, or `codex_review`. In shell mode, use `--provider <name>` with `cli quota|models|exec|review`. Omit the option to use `codex`. Results and job status include the provider ID. Pass the same provider when resuming a session.
+
+| ID | Executable override | `sandboxEnforcement` | Capabilities and permissions |
+| :--- | :--- | :--- | :--- |
+| `codex` (default) | `CODEX_BIN` | `provider-enforced` | Live quota, models, resume, images, profiles, and native sandbox modes. |
+| `claude` | `CLAUDE_BIN` | `provider-enforced` | Resume by session UUID and ephemeral runs. Read-only uses plan mode with Read, Grep, and Glob, with settings sources, configured MCP servers, and slash commands disabled. |
+| `antigravity` | `ANTIGRAVITY_BIN` or `AGY_BIN` | `mode-based` | Model discovery and resume. Read-only uses plan mode with the CLI sandbox and slash commands disabled. |
+| `cursor` | `CURSOR_AGENT_BIN` | `mode-based` | Resume and read-only Ask mode. Writable requests use Cursor's configured permissions. |
+| `grok` | `GROK_BIN` | `advisory` | Read-only uses prompt instructions and the CLI's default approval policy. Writable requests use `--always-approve`. |
+| Custom provider | `CODEX_BRIDGE_PROVIDERS_FILE` | `advisory` | Permissions depend on the configured CLI and prompt instructions. |
+
+Call `codex_list_providers` or `cli providers` to check which executables resolve. Quota and model calls return `source: "provider-unsupported"` when the selected provider lacks that feature. `sandboxPolicy` identifies the provider's permission policy. Scoped non-Codex reviews receive bounded Git diff or status context. Reviews with `mode-based` or `advisory` enforcement include a `sandboxNotice` describing the limits of the provider mode or prompt policy.
+
+MCP and the shell CLI share provider-scoped session bindings and serialize turns for the same session through OS file locks under `<CODEX_HOME>/.codex-bridge`.
+
+Set `CODEX_BRIDGE_PROVIDERS_FILE` to a trusted UTF-8 JSON file containing one definition or an array. Each definition requires `id`, `display_name`, and `command`. Optional fields include `exec_args`, `cwd_flag`, `model_flag`, `resume_flag`, `env`, and boolean `capabilities` for `exec`, `review`, and `resume`. Set `prompt_mode` to `stdin` (default) or `arg` (appended argument), and `output_mode` to `text` (default), `json`, or `jsonl`. JSON output can include `response`, `session_id`, and `usage`. Custom CLI permissions come from its configuration and the bridge's prompt instructions.
+
+```json
+{
+  "id": "generic",
+  "display_name": "Local Review CLI",
+  "command": "local-review",
+  "exec_args": ["run"],
+  "model_flag": "--model",
+  "prompt_mode": "stdin",
+  "output_mode": "json"
+}
+```
+
+Restart the bridge after changing the provider file. Provider discovery reports invalid entries and duplicate IDs.
 
 ---
 
 ## Prerequisites
 
-1. **OpenAI Codex CLI** installed and signed in:
+1. **Python 3.10+** installed.
+2. At least one [provider CLI](#providers) installed and authenticated as required. To use the default provider, check Codex with:
    ```bash
    codex --version
    codex login status    # Should show: Logged in using ChatGPT
-   ```
-2. **Python 3.10+** installed:
-   ```bash
-   python --version
    ```
 
 ---
@@ -111,7 +142,7 @@ Installs the MCP server, `codex-delegate` skill, always-on rule, and `codex_work
 
 ### 2. Claude Code and Claude Desktop
 
-The native plugin bundles all 6 MCP tools, the `codex-delegate` skill, and a native `codex-worker` subagent *(on Claude Desktop, plugin-local MCP servers and subagents apply to **Cowork** and **Claude Code**; if you use the standard Desktop **Chat** tab, use [Manual Setup](#manual-setup-custom-python-path-or-environment-variables) below)*.
+The native plugin bundles all 7 MCP tools, the `codex-delegate` skill, and a native `codex-worker` subagent. On Claude Desktop, these apply to **Cowork** and **Claude Code**. For the standard Desktop **Chat** tab, see [Manual Setup](#manual-setup-desktop-chat-tab-custom-python-path-or-env-vars).
 
 #### Option A: Sync via GitHub Marketplace (Recommended — Easy Updates)
 
@@ -151,7 +182,7 @@ The native plugin bundles all 6 MCP tools, the `codex-delegate` skill, and a nat
 
 ### 3. DeepSeek Harness
 
-DSH supports `codex-bridge` as a native Cordis plugin bundle, automatically mounting all 6 MCP tools and the bundled `codex-delegate` skill (no manual skill copying required).
+DSH supports `codex-bridge` as a native Cordis plugin bundle and automatically mounts all 7 MCP tools and the bundled `codex-delegate` skill.
 
 - **Install via DSH CLI (Recommended)**:
   ```bash
@@ -212,6 +243,21 @@ Once installed, try asking your main agent:
 - *"Ask Codex (`gpt-6.2-astra`) in read-only background mode to review my uncommitted changes for bugs and edge cases."*
 - *"Send this UI screenshot to Codex via `codex_exec` and check layout alignment against `src/App.tsx`."*
 
+## CLI Usage
+
+Run these commands from the plugin or repository root. Use the full script path from a host's background shell. With host completion notifications enabled, the main agent can collect the output when the process finishes. The bridge execution timeout applies.
+
+```bash
+python -u server/codex_mcp_server.py cli --help
+python -u server/codex_mcp_server.py cli providers
+python -u server/codex_mcp_server.py cli quota
+python -u server/codex_mcp_server.py cli models --provider antigravity
+python -u server/codex_mcp_server.py cli exec --cwd "/path/to/repo" --prompt-file "prompt.txt"
+python -u server/codex_mcp_server.py cli review --provider claude --cwd "/path/to/repo" --uncommitted
+```
+
+`exec` and `review` return JSON by default. Add `--raw` to print only the response text on success.
+
 ---
 
 ## Environment Variables
@@ -221,6 +267,8 @@ All environment variables are optional:
 | Variable | Description |
 | :--- | :--- |
 | `CODEX_BIN` | Explicit path to `codex` / `codex.exe` if not on `PATH`. |
+| `CLAUDE_BIN`, `ANTIGRAVITY_BIN` / `AGY_BIN`, `CURSOR_AGENT_BIN`, `GROK_BIN` | Override the corresponding provider executable. |
+| `CODEX_BRIDGE_PROVIDERS_FILE` | Path to JSON definitions for custom providers. |
 | `CODEX_HOME` | Custom Codex auth/state directory (defaults to `~/.codex`). |
 | `CODEX_DEFAULT_MODEL` | Fallback model id when `model` and `profile` are omitted. |
 | `CODEX_BRIDGE_PYTHON` | Explicit Python path for the native DSH plugin bundle. |
@@ -250,7 +298,7 @@ If tools do not show up in your client, verify that the server itself responds c
     | python3 -u server/codex_mcp_server.py
   ```
 
-- **Prints 2 JSON lines listing all 6 tools**: The server is working — check your client's config path, specify the full path to Python, and fully restart the client (in WorkBuddy, also click **Trust** under Custom Connectors).
+- If you see two JSON replies and seven tools, check your client's config path, specify the full path to Python, and restart the client. In WorkBuddy, also click **Trust** under Custom Connectors.
 - **Hangs with no output**: Make sure `-u` is included in `args` so Python does not buffer stdout.
 
 ---
