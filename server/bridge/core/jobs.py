@@ -468,7 +468,20 @@ def tool_job_status(
 
     with job_state.JOBS_LOCK:
         _prune_finished_jobs_unlocked()
-        jobs_list = [_serialize_job(j, include_result=include_results) for j in job_state.JOBS.values()]
+        all_jobs = list(job_state.JOBS.values())
+        jobs_list = [_serialize_job(j, include_result=include_results) for j in all_jobs]
+        active_writable = [
+            {
+                "jobId": j["jobId"],
+                "provider": j["meta"].get("provider", "codex"),
+                "sandbox": j["meta"].get("requestedSandbox"),
+                "cwd": j["meta"].get("cwd"),
+                "status": j["status"],
+            }
+            for j in all_jobs
+            if j["status"] not in _TERMINAL_JOB_STATUSES
+            and j["meta"].get("requestedSandbox") in ("workspace-write", "danger-full-access")
+        ]
     if session_store is None:
         with session_state.SESSIONS_LOCK:
             bindings = session_state.SESSION_BINDINGS.copy()
@@ -501,7 +514,14 @@ def tool_job_status(
         ]
     else:
         sessions_list = []
-    return {"totalJobs": len(jobs_list), "jobs": jobs_list, "activeSessions": sessions_list}
+    out: dict[str, Any] = {"totalJobs": len(jobs_list), "jobs": jobs_list, "activeSessions": sessions_list}
+    if active_writable:
+        out["activeWritableJobs"] = active_writable
+        out["warning"] = (
+            f"{len(active_writable)} writable background job(s) are still active; "
+            "avoid editing those working directories concurrently or cancel them with codex_job_cancel."
+        )
+    return out
 
 
 def _get_mcp_task_unlocked(task_id: Any) -> dict[str, Any]:
@@ -541,13 +561,61 @@ def _cancel_job(job_id: str, *, mcp_task: bool = False) -> dict[str, Any]:
         return _serialize_job(job, include_result=True)
 
 
+def _cancel_all_jobs(*, provider: str | None = None) -> dict[str, Any]:
+    targets: list[dict[str, Any]] = []
+    with job_state.JOBS_LOCK:
+        for job in job_state.JOBS.values():
+            if job["status"] in _TERMINAL_JOB_STATUSES:
+                continue
+            if provider is not None and job["meta"].get("provider", "codex") != provider:
+                continue
+            targets.append(job)
+            if not job.get("isMcpTask") and job["status"] != "queued":
+                job["status"] = "cancelling"
+                if event := job.get("cancelEvent"):
+                    event.set()
+            else:
+                _cancel_job_unlocked(job)
+    for job in targets:
+        _publish_job_completion(job)
+    deadline = time.monotonic() + 5.0
+    for job in targets:
+        rem = max(0.0, deadline - time.monotonic())
+        if rem > 0:
+            job["doneEvent"].wait(timeout=rem)
+    with job_state.JOBS_LOCK:
+        serialized = [_serialize_job(job, include_result=True) for job in targets]
+    out: dict[str, Any] = {
+        "cancelledCount": len(serialized),
+        "cancelledJobIds": [job["jobId"] for job in targets],
+        "jobs": serialized,
+    }
+    if provider is not None:
+        out["provider"] = provider
+    return out
+
+
 def tool_job_cancel(args: dict[str, Any]) -> dict[str, Any]:
-    """Cancel a running or queued background Codex job (kills full process tree)."""
+    """Cancel one background job by job_id, or all active background jobs with all=true."""
     if not isinstance(args, dict):
         raise ValueError("Arguments must be an object.")
+    cancel_all = _as_bool(args.get("all"), False, "all")
     job_id = args.get("job_id")
+    provider_arg = args.get("provider")
+    provider: str | None = None
+    if provider_arg is not None:
+        if not isinstance(provider_arg, str) or not provider_arg.strip():
+            raise ValueError("'provider' must be a non-empty string.")
+        provider = provider_arg.strip()
+
+    if cancel_all:
+        if job_id is not None:
+            raise ValueError("Cannot combine 'all: true' with 'job_id'.")
+        return _cancel_all_jobs(provider=provider)
+    if provider is not None:
+        raise ValueError("'provider' filter requires 'all: true'.")
     if not isinstance(job_id, str) or not job_id.strip():
-        raise ValueError("'job_id' is required and must be a non-empty string.")
+        raise ValueError("Specify 'job_id' or set 'all: true' to cancel active background jobs.")
     return _cancel_job(job_id)
 
 

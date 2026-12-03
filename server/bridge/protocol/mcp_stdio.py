@@ -335,16 +335,26 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_job_cancel",
-        "description": "Cancel a running or queued background job by jobId and terminate its process tree.",
+        "description": (
+            "Cancel a running or queued background job by job_id (or all active background jobs "
+            "with all: true, optionally filtered by provider) and terminate its process tree."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {
                     "type": "string",
-                    "description": "The jobId to cancel.",
+                    "description": "The jobId to cancel (omit when using all: true).",
+                },
+                "all": {
+                    "type": "boolean",
+                    "description": "Cancel all queued/starting/running background jobs in one call.",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider ID filter when all is true.",
                 },
             },
-            "required": ["job_id"],
             "additionalProperties": False,
         },
     },

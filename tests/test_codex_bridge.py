@@ -3258,6 +3258,59 @@ def test_review_audit_fixes():
         doc = json.loads(doc_proc.stdout)
         assert doc["ok"] is True and doc["python"]["supported"] is True
         assert doc["mcp"]["toolCount"] == 7 and len(doc["providers"]) >= 5
+
+    # 7. Active writable jobs warning & codex_job_cancel(all=True, provider=...)
+    w_started = threading.Event()
+    c_started_2 = threading.Event()
+
+    def wait_until_cancelled(started_ev):
+        def _run(job_record):
+            started_ev.set()
+            job_record["cancelEvent"].wait(5.0)
+            return {
+                "exitCode": -2 if job_record["cancelEvent"].is_set() else 0,
+                "timedOut": False,
+                "cancelled": job_record["cancelEvent"].is_set(),
+                "timeoutSeconds": 60,
+                "response": "",
+            }
+        return _run
+
+    jw = jobs._launch_background_job(
+        kind="exec", run=wait_until_cancelled(w_started), request_data={"n": "w"},
+        timeout_seconds=60, meta={"provider": "codex", "requestedSandbox": "workspace-write", "cwd": os.getcwd()},
+        provider_name="Codex",
+    )
+    jcl = jobs._launch_background_job(
+        kind="exec", run=wait_until_cancelled(c_started_2), request_data={"n": "cl"},
+        timeout_seconds=60, meta={"provider": "claude", "requestedSandbox": "read-only", "cwd": os.getcwd()},
+        provider_name="Claude Code",
+    )
+    assert w_started.wait(3.0) and c_started_2.wait(3.0)
+
+    listed_jobs = mod.tool_job_status({})
+    assert len(listed_jobs.get("activeWritableJobs", [])) == 1, listed_jobs
+    assert listed_jobs["activeWritableJobs"][0]["jobId"] == jw["jobId"]
+    assert "writable background job" in listed_jobs.get("warning", "")
+
+    # Validation errors on bad combinations
+    for bad_args in ({"all": True, "job_id": jw["jobId"]}, {"provider": "claude"}, {}):
+        try:
+            mod.tool_job_cancel(bad_args)
+            raise AssertionError(f"Expected ValueError for {bad_args}")
+        except ValueError:
+            pass
+
+    # Provider-filtered cancel_all only cancels Claude job, leaving Codex writable job active
+    cancel_cl = mod.tool_job_cancel({"all": True, "provider": "claude"})
+    assert cancel_cl["cancelledCount"] == 1 and cancel_cl["cancelledJobIds"] == [jcl["jobId"]], cancel_cl
+    assert len(mod.tool_job_status({}).get("activeWritableJobs", [])) == 1
+
+    # Unfiltered cancel_all cancels the remaining Codex writable job and clears activeWritableJobs
+    cancel_rest = mod.tool_job_cancel({"all": True})
+    assert cancel_rest["cancelledCount"] == 1 and cancel_rest["cancelledJobIds"] == [jw["jobId"]], cancel_rest
+    after_cancel = mod.tool_job_status({})
+    assert "activeWritableJobs" not in after_cancel, after_cancel
     print("REVIEW AUDIT FIXES / DOCTOR: ALL PASSED")
 
 
