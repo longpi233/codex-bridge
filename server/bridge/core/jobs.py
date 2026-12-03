@@ -14,7 +14,7 @@ from typing import Any, Callable
 from .._compat import LegacyState, legacy_value
 from .arguments import _as_bool, _as_float
 from .encoding import _format_epoch_local, _log_event
-from .git_utils import _git_fingerprint
+from .git_utils import _apply_workspace_change_check, _git_fingerprint
 from .sessions import (
     _acquire_session_lock_ref,
     _check_resume_binding,
@@ -288,40 +288,42 @@ def _launch_background_job(
     def _worker() -> None:
         acquired = False
         try:
-            while not job_state.JOB_SEMAPHORE.acquire(timeout=0.5):
-                with job_state.JOBS_LOCK:
-                    if job_record["status"] in ("cancelling", "cancelled"):
-                        _cancel_job_unlocked(job_record)
-                        return
-            acquired = True
-            with job_state.JOBS_LOCK:
-                if job_record["status"] in ("cancelling", "cancelled"):
-                    _cancel_job_unlocked(job_record)
-                    return
-                job_record["status"] = "starting"
-
             with _resume_session(
                 session_key, session_store, job_record["cancelEvent"], pinned_lock=pinned_lock,
             ) as locked:
                 if not locked or job_record["cancelEvent"].is_set():
-                    res = _cancelled_result(timeout_seconds)
-                else:
-                    if session_store is None and session_key is not None and resume_check is not None:
-                        _, requested_cwd, requested_sandbox, built_sandbox = resume_check
-                        _check_resume_binding(
-                            session_key, requested_cwd, requested_sandbox, meta.get("cwd"), built_sandbox,
-                        )
-                    res = run(job_record)
+                    with job_state.JOBS_LOCK:
+                        _cancel_job_unlocked(job_record)
+                    return
+
+                while not job_state.JOB_SEMAPHORE.acquire(timeout=0.5):
+                    with job_state.JOBS_LOCK:
+                        if job_record["status"] in ("cancelling", "cancelled") or job_record["cancelEvent"].is_set():
+                            _cancel_job_unlocked(job_record)
+                            return
+                acquired = True
+                with job_state.JOBS_LOCK:
+                    if job_record["status"] in ("cancelling", "cancelled") or job_record["cancelEvent"].is_set():
+                        _cancel_job_unlocked(job_record)
+                        return
+                    job_record["status"] = "starting"
+
+                if session_store is None and session_key is not None and resume_check is not None:
+                    _, requested_cwd, requested_sandbox, built_sandbox = resume_check
+                    _check_resume_binding(
+                        session_key, requested_cwd, requested_sandbox, meta.get("cwd"), built_sandbox,
+                    )
+                res = run(job_record)
 
             res = {**meta, **res}
-            if start_fingerprint is not None and cwd:
-                end_fp = legacy_value("_git_fingerprint", _git_fingerprint)(cwd)
-                if end_fp and end_fp != start_fingerprint:
-                    res["workspaceChangedDuringReview"] = True
-                    res["warning"] = (
-                        (res.get("warning") + " " if res.get("warning") else "")
-                        + "Workspace HEAD or git status changed while background review was running."
-                    )
+            if kind == "review":
+                _apply_workspace_change_check(
+                    res,
+                    start_fingerprint,
+                    cwd,
+                    fingerprint_fn=legacy_value("_git_fingerprint", _git_fingerprint),
+                    background=True,
+                )
 
             with job_state.JOBS_LOCK:
                 if job_record["status"] in _TERMINAL_JOB_STATUSES:

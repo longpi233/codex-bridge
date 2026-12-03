@@ -21,7 +21,7 @@ from .._compat import LegacyState
 from ..core import jobs
 from ..core.arguments import VALID_REASONING_EFFORTS, _as_bool, _resolve_timeout_seconds, _review_scope, _validate_cli_token
 from ..core.encoding import _decode_bytes, _mask_account
-from ..core.git_utils import _git_fingerprint
+from ..core.git_utils import _apply_workspace_change_check, _git_fingerprint
 from ..core.jobs import _cancelled_result
 from ..core.process import (
     _WinJobObject,
@@ -31,7 +31,7 @@ from ..core.process import (
     _terminate_process_tree,
 )
 from ..core.sessions import (
-    VALID_SANDBOXES, _check_resume_binding, _resume_session, _validate_cwd, _validate_session_binding, _validate_session_id,
+    VALID_SANDBOXES, _check_resume_binding, _enforce_sandbox_cap, _resume_session, _validate_cwd, _validate_session_binding, _validate_session_id,
 )
 from .base import BaseProvider, ProviderCapabilities
 from .common import RunProgress, _has_nonzero_usage, _windows_launcher, run_process
@@ -276,22 +276,44 @@ class _AppServerClient:
         requests: list[tuple[str, dict[str, Any]]],
         timeout: float = 15.0,
     ) -> list[dict[str, Any]]:
-        with self._lock:
+        total_timeout = max(0.1, float(timeout))
+        deadline = time.monotonic() + total_timeout
+        lock_wait = deadline - time.monotonic()
+        if lock_wait <= 0 or not self._lock.acquire(timeout=lock_wait):
+            raise TimeoutError(
+                f"codex app-server timed out waiting for client lock after {total_timeout:.1f}s."
+            )
+        try:
             last_err: Exception | None = None
             for attempt in range(2):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    last_err = TimeoutError(
+                        f"codex app-server exceeded total timeout of {total_timeout:.1f}s."
+                    )
+                    break
                 try:
                     if self._proc is None or self._proc.poll() is not None or attempt == 1:
-                        self._start_unlocked(timeout=timeout)
-                    deadline = time.monotonic() + timeout
+                        self._start_unlocked(timeout=rem)
                     out: list[dict[str, Any]] = []
                     for method, params in requests:
-                        rem = max(1.0, deadline - time.monotonic())
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError(
+                                f"codex app-server exceeded total timeout of {total_timeout:.1f}s before {method}."
+                            )
                         out.append(self._send_rpc_unlocked(method, params, timeout=rem))
                     return out
                 except Exception as exc:
                     last_err = exc
                     self._stop_unlocked()
+                    if isinstance(exc, TimeoutError) or (deadline - time.monotonic()) <= 0.2:
+                        break
+            if isinstance(last_err, TimeoutError):
+                raise last_err
             raise RuntimeError(f"codex app-server call failed: {last_err}")
+        finally:
+            self._lock.release()
 
     def close(self) -> None:
         with self._lock:
@@ -804,6 +826,16 @@ def tool_quota_status(args: dict[str, Any]) -> dict[str, Any]:
                 ordinary_allowed, primary, secondary, credits=credits, account=acc
             ),
         }
+    except TimeoutError as exc:
+        return {
+            "source": "quota-unavailable",
+            "timedOut": True,
+            "warning": f"Live app-server quota query timed out; skipped stale session log fallback: {exc}",
+            "primary5hWindow": None,
+            "secondary7dWindow": None,
+            "credits": None,
+            "recommendation": _compute_recommendation(None, None, None),
+        }
     except Exception as exc:
         fallback = _fallback_session_rate_limits()
         if fallback:
@@ -831,11 +863,15 @@ def tool_list_models(args: dict[str, Any]) -> dict[str, Any]:
         seen_cursors: set[str] = set()
         truncated_reason: str | None = None
         max_pages = 50
+        deadline = time.monotonic() + 25.0
         for _ in range(max_pages):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("model/list exceeded total timeout of 25.0s.")
             params: dict[str, Any] = {"includeHidden": include_hidden}
             if cursor:
                 params["cursor"] = cursor
-            (msg,) = codex_state.APP_SERVER.call_batch([("model/list", params)], timeout=25.0)
+            (msg,) = codex_state.APP_SERVER.call_batch([("model/list", params)], timeout=remaining)
             if "error" in msg:
                 raise RuntimeError(f"model/list error: {msg['error']}")
             result = msg.get("result")
@@ -1155,6 +1191,8 @@ def tool_exec(
     cwd, sandbox = requested_cwd, sandbox_arg or "read-only"
     if session_id and not persistent_resume:
         cwd, sandbox = _validate_session_binding(session_id, requested_cwd, sandbox_arg)
+    else:
+        _enforce_sandbox_cap(sandbox)
 
     codex_argv, env = codex_state._resolve_codex_argv()
 
@@ -1197,6 +1235,7 @@ def tool_exec(
             "model": model,
             "reasoningEffort": reasoning_effort,
             "requestedSandbox": sandbox,
+            "sandboxEnforcement": "provider-enforced",
             "cwd": cwd,
             "resumed": bool(session_id),
             "resumable": not ephemeral,
@@ -1363,6 +1402,7 @@ def tool_review(
         "reasoningEffort": reasoning_effort,
         "cwd": cwd,
         "requestedSandbox": "read-only",
+        "sandboxEnforcement": "provider-enforced",
         "reviewMode": review_mode,
     }
     if profile:
@@ -1398,10 +1438,9 @@ def tool_review(
         cancel_event=cancel_event,
         env=env,
     )
-    if start_fp is not None:
-        end_fp = codex_state._git_fingerprint(cwd)
-        if end_fp and end_fp != start_fp:
-            res["workspaceChangedDuringReview"] = True
+    _apply_workspace_change_check(
+        res, start_fp, cwd, fingerprint_fn=codex_state._git_fingerprint, background=False,
+    )
     res.update(meta)
     return res
 

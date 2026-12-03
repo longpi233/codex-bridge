@@ -12,12 +12,13 @@ from typing import Any
 from .._compat import legacy_value
 from ..core.arguments import VALID_REASONING_EFFORTS, _as_bool, _resolve_timeout_seconds, _review_scope, _validate_cli_token
 from ..core.encoding import _decode_bytes
-from ..core.git_utils import GIT_DIFF_OPTIONS, _git_fingerprint, _review_git
+from ..core.git_utils import GIT_DIFF_OPTIONS, _apply_workspace_change_check, _git_fingerprint, _review_git
 from ..core.jobs import _cancelled_result, _launch_background_job
 from ..core.process import _filter_stderr_noise, _is_win_batch
 from ..core.sessions import (
     VALID_SANDBOXES,
     _check_resume_binding,
+    _enforce_sandbox_cap,
     _resume_session,
     _session_key,
     _validate_cwd,
@@ -222,6 +223,8 @@ class SubprocessProvider(BaseProvider):
         cwd, sandbox = requested_cwd, requested_sandbox or "read-only"
         if key and not persistent_resume:
             cwd, sandbox = _validate_session_binding(key, requested_cwd, requested_sandbox)
+        if not persistent_resume:
+            _enforce_sandbox_cap(sandbox)
         if not persistent_resume and sandbox != "read-only" and cwd is None:
             raise ValueError(f"'cwd' is required when sandbox is '{sandbox}'.")
 
@@ -239,18 +242,23 @@ class SubprocessProvider(BaseProvider):
                 raise ValueError("'request_id' must be a non-empty string.")
             request_id = request_id.strip()
 
-        meta = {
+        enforcement = self.capabilities.sandboxEnforcement
+        meta: dict[str, Any] = {
             "provider": self.id, "model": model, "reasoningEffort": applied_effort,
             "requestedSandbox": sandbox, "sandboxPolicy": self.policy(sandbox),
+            "sandboxEnforcement": enforcement,
             "cwd": cwd, "resumed": bool(session_id), "resumable": resumable,
         }
         if _review is not None:
             meta["reviewMode"] = "focused-readonly-exec"
-            if self.capabilities.sandboxEnforcement != "provider-enforced":
-                meta["sandboxNotice"] = (
-                    "Provider mode or prompt policy supplies the read-only controls. "
-                    "OS-level enforcement is outside this policy."
-                )
+        if sandbox == "read-only" and enforcement != "provider-enforced":
+            meta["sandboxNotice"] = (
+                "Prompt-only advisory policy (mode or prompt policy) supplies the read-only controls; "
+                "the provider CLI does not enforce OS-level read-only sandboxing."
+                if enforcement == "advisory"
+                else "Provider mode or prompt policy supplies the read-only controls; "
+                "OS-level enforcement is outside this policy."
+            )
         if cancel_event is not None and cancel_event.is_set():
             return {**meta, **_cancelled_result(timeout)}
 
@@ -308,10 +316,8 @@ class SubprocessProvider(BaseProvider):
             if key and not persistent_resume:
                 _check_resume_binding(key, requested_cwd, requested_sandbox, cwd, sandbox)
             result = run()
-        if start is not None and (end := fingerprint(cwd)) and end != start:
-            result["workspaceChangedDuringReview"] = True
-            warning = result.get("warning", "")
-            result["warning"] = f"{warning} Workspace HEAD or git status changed during review.".strip()
+        if _review is not None:
+            _apply_workspace_change_check(result, start, cwd, fingerprint_fn=fingerprint, background=False)
         return result
 
     def _run(

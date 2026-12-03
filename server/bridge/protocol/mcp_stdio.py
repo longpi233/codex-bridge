@@ -741,6 +741,34 @@ def _cancel_inflight_request(msg: dict[str, Any]) -> None:
                     _clear_cancel_event(target_id, ev)
 
 
+def _handle_batch(items: list[Any]) -> None:
+    batch_responses: list[dict[str, Any]] = []
+    for item in items:
+        err_obj = _validate_envelope_error(item)
+        if err_obj is not None:
+            batch_responses.append(err_obj)
+            continue
+        has_id = "id" in item
+        method = item["method"]
+        if not has_id and method == "notifications/cancelled":
+            _cancel_inflight_request(item)
+            continue
+        if not has_id and method == "notifications/initialized":
+            continue
+        if not has_id:
+            continue
+        item_id = item.get("id")
+        cancel_event = threading.Event()
+        with protocol_state.CANCEL_LOCK:
+            protocol_state.CANCEL_EVENTS[item_id] = cancel_event
+        try:
+            _handle_request(item, cancel_event, send_fn=batch_responses.append)
+        finally:
+            _clear_cancel_event(item_id, cancel_event)
+    if batch_responses:
+        _send_raw(batch_responses)
+
+
 def main() -> None:
     global NEGOTIATED_PROTOCOL_VERSION, INITIALIZED_SESSION
     NEGOTIATED_PROTOCOL_VERSION = PROTOCOL_VERSION
@@ -770,24 +798,7 @@ def main() -> None:
                         "error": {"code": -32600, "message": "Invalid Request: batch requires non-empty array under protocolVersion 2025-03-26"},
                     })
                     continue
-                batch_responses: list[dict[str, Any]] = []
-                for item in msg:
-                    err_obj = _validate_envelope_error(item)
-                    if err_obj is not None:
-                        batch_responses.append(err_obj)
-                        continue
-                    has_id = "id" in item
-                    method = item["method"]
-                    if not has_id and method == "notifications/cancelled":
-                        _cancel_inflight_request(item)
-                        continue
-                    if not has_id and method == "notifications/initialized":
-                        continue
-                    if not has_id:
-                        continue
-                    _handle_request(item, threading.Event(), send_fn=batch_responses.append)
-                if batch_responses:
-                    _send_raw(batch_responses)
+                executor.submit(_handle_batch, msg)
                 continue
 
             err_obj = _validate_envelope_error(msg)

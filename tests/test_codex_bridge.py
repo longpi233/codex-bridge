@@ -2990,6 +2990,277 @@ else:
     print("MULTI-CLI PROVIDERS / MCP / CLI: ALL PASSED")
 
 
+def test_review_audit_fixes():
+    from bridge.core import git_utils, jobs, sessions as sessions_mod
+    from bridge.providers import codex as codex_mod
+
+    # 1. P1: Queued resumes on one session must NOT starve an independent session's concurrency slot.
+    orig_sem = jobs.JOB_SEMAPHORE
+    jobs.JOB_SEMAPHORE = threading.Semaphore(2)
+    try:
+        a_started = threading.Event()
+        c_started = threading.Event()
+        release_a = threading.Event()
+        sid_shared = "11111111-1111-4111-8111-111111111111"
+        sid_other = "22222222-2222-4222-8222-222222222222"
+
+        def run_a(job_record):
+            a_started.set()
+            release_a.wait(5.0)
+            return {"exitCode": 0, "timedOut": False, "cancelled": False, "timeoutSeconds": 60, "response": "a"}
+
+        def run_b(job_record):
+            return {"exitCode": 0, "timedOut": False, "cancelled": False, "timeoutSeconds": 60, "response": "b"}
+
+        def run_c(job_record):
+            c_started.set()
+            return {"exitCode": 0, "timedOut": False, "cancelled": False, "timeoutSeconds": 60, "response": "c"}
+
+        ja = jobs._launch_background_job(
+            kind="exec", run=run_a, request_data={"n": "a"}, timeout_seconds=60,
+            meta={"provider": "codex"}, session_id=sid_shared, provider_name="Codex",
+        )
+        assert a_started.wait(3.0), "Job A failed to start"
+        # Two queued waiters on the same session must NOT occupy the second global slot.
+        jb1 = jobs._launch_background_job(
+            kind="exec", run=run_b, request_data={"n": "b1"}, timeout_seconds=60,
+            meta={"provider": "codex"}, session_id=sid_shared, provider_name="Codex",
+        )
+        jb2 = jobs._launch_background_job(
+            kind="exec", run=run_b, request_data={"n": "b2"}, timeout_seconds=60,
+            meta={"provider": "codex"}, session_id=sid_shared, provider_name="Codex",
+        )
+        time.sleep(0.15)
+        jc = jobs._launch_background_job(
+            kind="exec", run=run_c, request_data={"n": "c"}, timeout_seconds=60,
+            meta={"provider": "codex"}, session_id=sid_other, provider_name="Codex",
+        )
+        assert c_started.wait(3.0), "Independent session Job C was starved by same-session waiters!"
+        release_a.set()
+        for jid in (ja["jobId"], jb1["jobId"], jb2["jobId"], jc["jobId"]):
+            st = mod.tool_job_status({"job_id": jid, "wait_seconds": 5.0})
+            assert st["status"] == "completed", st
+    finally:
+        jobs.JOB_SEMAPHORE = orig_sem
+
+    # 2. P1: AppServerClient.call_batch enforces a single overall deadline (including lock wait & retry)
+    # and tool_quota_status returns quota-unavailable (no session log fallback) on TimeoutError.
+    client = codex_mod._AppServerClient()
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_lock():
+        with client._lock:
+            lock_held.set()
+            release_lock.wait(3.0)
+
+    holder = threading.Thread(target=hold_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(2.0)
+    t0 = time.monotonic()
+    try:
+        try:
+            client.call_batch([("account/read", {})], timeout=0.25)
+            raise AssertionError("Expected TimeoutError when client lock is held past timeout")
+        except TimeoutError:
+            pass
+        assert time.monotonic() - t0 < 1.0, "Lock wait exceeded overall timeout budget"
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+    attempts = 0
+    orig_start = client._start_unlocked
+
+    def slow_fail_start(timeout=15.0):
+        nonlocal attempts
+        attempts += 1
+        time.sleep(0.25)
+        raise RuntimeError("init failed")
+
+    client._start_unlocked = slow_fail_start
+    try:
+        t0 = time.monotonic()
+        try:
+            client.call_batch([("account/read", {})], timeout=0.35)
+            raise AssertionError("Expected failure from slow_fail_start")
+        except RuntimeError:
+            pass
+        assert attempts == 1, f"Should not retry after timeout budget is exhausted (attempts={attempts})"
+        assert time.monotonic() - t0 < 0.8
+    finally:
+        client._start_unlocked = orig_start
+
+    with tempfile.TemporaryDirectory(prefix="codex-timeout-quota-") as q_home:
+        sess_dir = Path(q_home) / "sessions" / "2026" / "12" / "03"
+        sess_dir.mkdir(parents=True)
+        (sess_dir / "rollout.jsonl").write_text(
+            json.dumps({
+                "timestamp": "2026-12-03T10:00:00Z",
+                "payload": {"rate_limits": {"primary": {"used_percent": 10, "window_minutes": 300, "resets_at": int(time.time()) + 3600}}},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        orig_cb = mod.APP_SERVER.call_batch
+        try:
+            def _raise_timeout(reqs, timeout=15.0):
+                raise TimeoutError("simulated timeout")
+
+            mod.APP_SERVER.call_batch = _raise_timeout
+            with patch.dict(os.environ, {"CODEX_HOME": q_home}):
+                q_to = mod.tool_quota_status({})
+            assert q_to["source"] == "quota-unavailable", q_to
+            assert q_to.get("timedOut") is True, q_to
+        finally:
+            mod.APP_SERVER.call_batch = orig_cb
+
+    # 3. P2: 2025-03-26 JSON-RPC batch executes asynchronously and does NOT block subsequent ping.
+    with tempfile.TemporaryDirectory(prefix="codex-batch-async-") as b_tmp:
+        fake_codex = Path(b_tmp) / ("slow_codex.cmd" if os.name == "nt" else "slow_codex.sh")
+        if os.name == "nt":
+            fake_codex.write_text(
+                f'@echo off\r\n"{sys.executable}" -c "import time; time.sleep(0.6); print(\'ok\')"\r\n',
+                encoding="utf-8",
+            )
+        else:
+            fake_codex.write_text(
+                f'#!/bin/sh\n"{sys.executable}" -c "import time; time.sleep(0.6); print(\'ok\')"\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_codex, 0o755)
+        env = {**os.environ, "CODEX_BIN": str(fake_codex), "CODEX_HOME": b_tmp}
+        with subprocess.Popen(
+            [sys.executable, "-u", SERVER_PATH],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        ) as proc:
+            assert proc.stdin and proc.stdout
+            proc.stdin.write((json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+            }) + "\n").encode())
+            proc.stdin.flush()
+            init_line = json.loads(proc.stdout.readline().decode("utf-8"))
+            assert init_line["result"]["protocolVersion"] == "2025-03-26"
+
+            t_send = time.monotonic()
+            proc.stdin.write((json.dumps([
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "codex_exec", "arguments": {"prompt": "slow batch item"}}},
+            ]) + "\n").encode())
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}) + "\n").encode())
+            proc.stdin.flush()
+
+            first = json.loads(proc.stdout.readline().decode("utf-8"))
+            ping_ms = (time.monotonic() - t_send) * 1000.0
+            second = json.loads(proc.stdout.readline().decode("utf-8"))
+            assert isinstance(first, dict) and first.get("id") == 3, f"Expected ping before slow batch, got {first}"
+            assert ping_ms < 450.0, f"Ping was blocked by batch ({ping_ms:.1f}ms)"
+            assert isinstance(second, list) and len(second) == 1 and second[0].get("id") == 2, second
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+
+    # 4. P2: Persistent session store stats and explicit prune (cli sessions).
+    with tempfile.TemporaryDirectory(prefix="codex-session-prune-") as s_home:
+        store = Path(s_home) / ".codex-bridge"
+        store.mkdir(parents=True)
+        now = time.time()
+        (store / "sessions.json").write_text(
+            json.dumps({
+                "11111111-1111-4111-8111-111111111111": {"cwd": s_home, "sandbox": "read-only", "lastUsedAt": now - 10 * 86400},
+                "22222222-2222-4222-8222-222222222222": {"cwd": s_home, "sandbox": "read-only", "lastUsedAt": now - 2 * 86400},
+                sessions_mod._session_key("claude", "33333333-3333-4333-8333-333333333333"): {"cwd": s_home, "sandbox": "read-only", "lastUsedAt": now - 60},
+            }),
+            encoding="utf-8",
+        )
+        s_env = {**os.environ, "CODEX_HOME": s_home}
+        st_proc = subprocess.run(
+            [sys.executable, "-u", SERVER_PATH, "cli", "sessions"],
+            capture_output=True, text=True, env=s_env, timeout=15,
+        )
+        assert st_proc.returncode == 0, st_proc.stderr
+        stats = json.loads(st_proc.stdout)
+        assert stats["totalSessions"] == 3 and stats["byProvider"] == {"codex": 2, "claude": 1}, stats
+
+        dry_proc = subprocess.run(
+            [sys.executable, "-u", SERVER_PATH, "cli", "sessions", "--prune", "--keep", "2", "--dry-run"],
+            capture_output=True, text=True, env=s_env, timeout=15,
+        )
+        assert dry_proc.returncode == 0, dry_proc.stderr
+        dry_res = json.loads(dry_proc.stdout)
+        assert dry_res["dryRun"] is True and dry_res["removedCount"] == 1 and dry_res["afterCount"] == 2
+        assert sessions_mod._session_store_stats(store)["totalSessions"] == 3
+
+        prune_proc = subprocess.run(
+            [sys.executable, "-u", SERVER_PATH, "cli", "sessions", "--prune", "--keep", "2"],
+            capture_output=True, text=True, env=s_env, timeout=15,
+        )
+        assert prune_proc.returncode == 0, prune_proc.stderr
+        prune_res = json.loads(prune_proc.stdout)
+        assert prune_res["removedCount"] == 1 and prune_res["removedSessionIds"] == ["11111111-1111-4111-8111-111111111111"]
+        assert sessions_mod._session_store_stats(store)["totalSessions"] == 2
+
+    # 5. P2: Workspace change check distinguishes partial (>512 untracked), unknown, and unchanged.
+    with tempfile.TemporaryDirectory(prefix="codex-fp-partial-") as repo_dir:
+        subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=repo_dir, check=True, capture_output=True)
+        (Path(repo_dir) / "base.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "base.txt"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+        fp_clean = git_utils._git_fingerprint(repo_dir)
+        assert fp_clean is not None and fp_clean["partial"] is False
+        res_clean: dict[str, Any] = {}
+        git_utils._apply_workspace_change_check(res_clean, fp_clean, repo_dir)
+        assert res_clean["workspaceChangeCheck"] == "unchanged" and res_clean["workspaceChangedDuringReview"] is False
+
+        res_unk: dict[str, Any] = {}
+        git_utils._apply_workspace_change_check(res_unk, None, repo_dir)
+        assert res_unk["workspaceChangeCheck"] == "unknown" and "workspaceChangedDuringReview" not in res_unk
+
+        for i in range(513):
+            (Path(repo_dir) / f"u_{i:04d}.txt").write_text("x", encoding="utf-8")
+        fp_partial = git_utils._git_fingerprint(repo_dir)
+        assert fp_partial is not None and fp_partial["partial"] is True
+        assert fp_partial["untrackedTotal"] == 513 and fp_partial["untrackedChecked"] == 512
+        res_partial: dict[str, Any] = {}
+        git_utils._apply_workspace_change_check(res_partial, fp_partial, repo_dir)
+        assert res_partial["workspaceChangeCheck"] == "partial" and res_partial["workspaceChangedDuringReview"] is False
+        assert "512 of 513" in res_partial["workspaceChangeCheckNote"]
+
+    # 6. Sandbox cap (CODEX_BRIDGE_MAX_SANDBOX) & cli doctor --json.
+    with tempfile.TemporaryDirectory(prefix="codex-cap-") as cap_dir:
+        with patch.dict(os.environ, {"CODEX_BRIDGE_MAX_SANDBOX": "read-only"}):
+            try:
+                mod.tool_exec({"prompt": "hi", "cwd": cap_dir, "sandbox": "workspace-write"})
+                raise AssertionError("Expected ValueError for sandbox exceeding CODEX_BRIDGE_MAX_SANDBOX")
+            except ValueError as exc:
+                assert "CODEX_BRIDGE_MAX_SANDBOX" in str(exc)
+
+            # Even resuming an already-bound workspace-write session must respect the cap.
+            sid_cap = "44444444-4444-4444-8444-444444444444"
+            with sessions_mod.SESSIONS_LOCK:
+                sessions_mod.SESSION_BINDINGS[sid_cap] = {"cwd": cap_dir, "sandbox": "workspace-write", "lastUsedAt": time.time()}
+            try:
+                sessions_mod._validate_session_binding(sid_cap, cap_dir, None)
+                raise AssertionError("Expected ValueError when resumed session exceeds CODEX_BRIDGE_MAX_SANDBOX")
+            except ValueError as exc:
+                assert "CODEX_BRIDGE_MAX_SANDBOX" in str(exc)
+            finally:
+                with sessions_mod.SESSIONS_LOCK:
+                    sessions_mod.SESSION_BINDINGS.pop(sid_cap, None)
+
+        doc_proc = subprocess.run(
+            [sys.executable, "-u", SERVER_PATH, "cli", "doctor", "--json"],
+            capture_output=True, text=True, env={**os.environ, "CODEX_HOME": cap_dir}, timeout=15,
+        )
+        assert doc_proc.returncode == 0, doc_proc.stderr
+        doc = json.loads(doc_proc.stdout)
+        assert doc["ok"] is True and doc["python"]["supported"] is True
+        assert doc["mcp"]["toolCount"] == 7 and len(doc["providers"]) >= 5
+    print("REVIEW AUDIT FIXES / DOCTOR: ALL PASSED")
+
+
 def run_live_codex():
     q = mod.tool_quota_status({})
     assert q["source"] == "codex-app-server-live"
@@ -3044,5 +3315,6 @@ if __name__ == "__main__":
             test_cross_process_session_bindings()
             test_cli_subcommands()
             test_multi_cli_providers()
+            test_review_audit_fixes()
     if args.live:
         run_live_codex()

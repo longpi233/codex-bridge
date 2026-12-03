@@ -29,6 +29,24 @@ SESSION_LOCK_REFS: dict[str, int] = {}
 session_state = LegacyState(globals())
 
 
+def _max_sandbox_cap() -> str | None:
+    raw = os.environ.get("CODEX_BRIDGE_MAX_SANDBOX", "").strip()
+    if not raw:
+        return None
+    if raw not in VALID_SANDBOXES:
+        raise ValueError(f"Invalid CODEX_BRIDGE_MAX_SANDBOX={raw!r}; must be one of {VALID_SANDBOXES}.")
+    return raw
+
+
+def _enforce_sandbox_cap(sandbox: str) -> str:
+    cap = _max_sandbox_cap()
+    if cap is not None and _SANDBOX_RANK.get(sandbox, 0) > _SANDBOX_RANK[cap]:
+        raise ValueError(
+            f"Sandbox '{sandbox}' exceeds configured CODEX_BRIDGE_MAX_SANDBOX='{cap}'."
+        )
+    return sandbox
+
+
 def _session_store() -> Path:
     home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
     return Path(home).resolve() / ".codex-bridge"
@@ -253,7 +271,108 @@ def _validate_session_binding(
             f"Refusing '{sandbox}' resume on session {_split_session_key(session_id)[1]} which was created with "
             f"sandbox '{bound_sb}'."
         )
+    _enforce_sandbox_cap(sandbox)
     return resolved_cwd, sandbox
+
+
+def _write_session_store_unlocked(store: Path, bindings: dict[str, dict[str, Any]]) -> None:
+    handle = tempfile.NamedTemporaryFile(dir=store, mode="w", encoding="utf-8", delete=False)
+    temp_path = Path(handle.name)
+    try:
+        with handle:
+            json.dump(bindings, handle, ensure_ascii=False)
+        temp_path.replace(store / "sessions.json")
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _session_store_stats(store: Path) -> dict[str, Any]:
+    path = store / "sessions.json"
+    if not store.exists():
+        return {
+            "storePath": str(path),
+            "exists": False,
+            "fileSizeBytes": 0,
+            "totalSessions": 0,
+            "byProvider": {},
+            "oldestLastUsedAt": None,
+            "newestLastUsedAt": None,
+        }
+    with _session_file_lock(store / "sessions.lock"):
+        bindings = _read_session_store(store)
+        size_bytes = path.stat().st_size if path.exists() else 0
+    by_provider: dict[str, int] = {}
+    timestamps: list[float] = []
+    for key, meta in bindings.items():
+        provider, _ = _split_session_key(key)
+        by_provider[provider] = by_provider.get(provider, 0) + 1
+        ts = meta.get("lastUsedAt")
+        if isinstance(ts, (int, float)):
+            timestamps.append(float(ts))
+    return {
+        "storePath": str(path),
+        "exists": path.exists(),
+        "fileSizeBytes": size_bytes,
+        "totalSessions": len(bindings),
+        "byProvider": by_provider,
+        "oldestLastUsedAt": min(timestamps) if timestamps else None,
+        "newestLastUsedAt": max(timestamps) if timestamps else None,
+    }
+
+
+def _prune_session_store(
+    store: Path,
+    *,
+    keep: int | None = None,
+    max_age_days: float | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    if keep is not None and (isinstance(keep, bool) or keep < 0):
+        raise ValueError("'keep' must be a non-negative integer.")
+    if max_age_days is not None and (isinstance(max_age_days, bool) or max_age_days < 0):
+        raise ValueError("'max_age_days' must be a non-negative number.")
+    if keep is None and max_age_days is None:
+        raise ValueError("Specify at least one of 'keep' or 'max_age_days' when pruning sessions.")
+    path = store / "sessions.json"
+    if not store.exists():
+        return {
+            "storePath": str(path),
+            "dryRun": dry_run,
+            "beforeCount": 0,
+            "removedCount": 0,
+            "afterCount": 0,
+            "removedSessionIds": [],
+        }
+    now = time.time()
+    cutoff = now - (max_age_days * 86400.0) if max_age_days is not None else None
+    with _session_file_lock(store / "sessions.lock"):
+        bindings = _read_session_store(store)
+        before = len(bindings)
+        to_remove: set[str] = set()
+        if cutoff is not None:
+            for key, meta in bindings.items():
+                ts = meta.get("lastUsedAt", 0.0)
+                if not isinstance(ts, (int, float)) or float(ts) < cutoff:
+                    to_remove.add(key)
+        remaining = [
+            (key, meta) for key, meta in bindings.items() if key not in to_remove
+        ]
+        if keep is not None and len(remaining) > keep:
+            remaining.sort(key=lambda kv: float(kv[1].get("lastUsedAt", 0.0)) if isinstance(kv[1].get("lastUsedAt"), (int, float)) else 0.0)
+            excess = len(remaining) - keep
+            for key, _ in remaining[:excess]:
+                to_remove.add(key)
+        if to_remove and not dry_run:
+            kept = {key: meta for key, meta in bindings.items() if key not in to_remove}
+            _write_session_store_unlocked(store, kept)
+        return {
+            "storePath": str(path),
+            "dryRun": dry_run,
+            "beforeCount": before,
+            "removedCount": len(to_remove),
+            "afterCount": before - len(to_remove),
+            "removedSessionIds": sorted(_split_session_key(k)[1] for k in to_remove),
+        }
 
 
 def _prune_sessions_unlocked() -> None:

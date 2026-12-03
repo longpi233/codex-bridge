@@ -4,16 +4,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import platform
 import signal
+import subprocess
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
-from ..core.encoding import _configure_stdio
-from ..core.sessions import VALID_SANDBOXES, _session_store
-from ..providers.codex import VALID_REASONING_EFFORTS
+from .. import CLIENT_INFO
+from ..core.encoding import _configure_stdio, _decode_bytes
+from ..core.sessions import (
+    VALID_SANDBOXES,
+    _max_sandbox_cap,
+    _prune_session_store,
+    _session_store,
+    _session_store_stats,
+)
+from ..providers.codex import VALID_REASONING_EFFORTS, _codex_home, codex_state
 from ..providers.registry import PROVIDERS
+from .mcp_stdio import SUPPORTED_PROTOCOL_VERSIONS, TOOLS
 
 
 class _CliArgumentParser(argparse.ArgumentParser):
@@ -25,6 +36,13 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser = _CliArgumentParser(prog=f"{Path(sys.argv[0]).name} cli")
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("providers", help="List registered CLI providers")
+    doctor = subcommands.add_parser("doctor", help="Inspect Python, providers, sandbox cap, and session store without running models")
+    doctor.add_argument("--json", dest="as_json", action="store_true", help="Output JSON (default)")
+    sessions = subcommands.add_parser("sessions", help="Inspect or prune persisted CLI session bindings")
+    sessions.add_argument("--prune", action="store_true", help="Prune persisted sessions by count or age")
+    sessions.add_argument("--keep", type=int, help="Keep at most N most recently used sessions when pruning")
+    sessions.add_argument("--max-age-days", type=float, help="Remove sessions older than this many days when pruning")
+    sessions.add_argument("--dry-run", action="store_true", help="Report what --prune would remove without modifying sessions.json")
     quota = subcommands.add_parser("quota", help="Show provider quota and reset times")
     models = subcommands.add_parser("models", help="List provider models")
     models.add_argument("--include-hidden", action="store_true")
@@ -68,6 +86,74 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _doctor_report() -> dict[str, Any]:
+    is_wsl = bool(
+        os.environ.get("WSL_DISTRO_NAME")
+        or os.environ.get("WSL_INTEROP")
+        or ("microsoft" in platform.release().lower())
+    )
+    codex_version: str | None = None
+    codex_argv: list[str] | None = None
+    codex_error: str | None = None
+    try:
+        argv, env = codex_state._resolve_codex_argv()
+        codex_argv = argv
+        proc = subprocess.run(
+            [*argv, "--version"],
+            capture_output=True,
+            timeout=3,
+            env=env,
+        )
+        ver_text = _decode_bytes(proc.stdout or proc.stderr).strip()
+        codex_version = ver_text.splitlines()[0] if ver_text else None
+    except Exception as exc:
+        codex_error = str(exc)
+
+    sandbox_cap: str | None = None
+    sandbox_cap_error: str | None = None
+    try:
+        sandbox_cap = _max_sandbox_cap()
+    except ValueError as exc:
+        sandbox_cap_error = str(exc)
+
+    providers_info = PROVIDERS.describe()
+    return {
+        "ok": sys.version_info >= (3, 10) and sandbox_cap_error is None,
+        "bridge": CLIENT_INFO,
+        "python": {
+            "version": platform.python_version(),
+            "executable": sys.executable,
+            "supported": sys.version_info >= (3, 10),
+        },
+        "platform": {
+            "system": platform.system(),
+            "release": platform.release(),
+            "machine": platform.machine(),
+            "isWsl": is_wsl,
+            "cwd": os.getcwd(),
+            "codexHome": _codex_home(),
+        },
+        "codex": {
+            "resolvedArgv": codex_argv,
+            "version": codex_version,
+            "error": codex_error,
+        },
+        "sandbox": {
+            "default": "read-only",
+            "maxSandboxCap": sandbox_cap,
+            "error": sandbox_cap_error,
+        },
+        "sessionStore": _session_store_stats(_session_store()),
+        "mcp": {
+            "supportedProtocolVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
+            "toolCount": len(TOOLS),
+            "tools": [tool["name"] for tool in TOOLS],
+        },
+        "providers": providers_info["providers"],
+        **({"providerWarnings": providers_info["warnings"]} if "warnings" in providers_info else {}),
+    }
+
+
 def _cli_main(argv: list[str]) -> int:
     default_provider = provider = PROVIDERS.get()
     try:
@@ -76,6 +162,23 @@ def _cli_main(argv: list[str]) -> int:
         command = options.pop("command")
         if command == "providers":
             print(json.dumps(PROVIDERS.describe(), ensure_ascii=False, indent=2))
+            return 0
+        if command == "doctor":
+            report = _doctor_report()
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report["ok"] else 1
+        if command == "sessions":
+            store = _session_store()
+            if options.pop("prune"):
+                result = _prune_session_store(
+                    store,
+                    keep=options.pop("keep"),
+                    max_age_days=options.pop("max_age_days"),
+                    dry_run=options.pop("dry_run"),
+                )
+            else:
+                result = _session_store_stats(store)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         provider = PROVIDERS.get(options.pop("provider"))
         raw = options.pop("raw", False)

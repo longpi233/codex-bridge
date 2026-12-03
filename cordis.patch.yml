@@ -113,6 +113,7 @@
             const keys = [
               "CODEX_BIN", "CLAUDE_BIN", "ANTIGRAVITY_BIN", "AGY_BIN",
               "CURSOR_AGENT_BIN", "GROK_BIN", "CODEX_BRIDGE_PROVIDERS_FILE",
+              "CODEX_BRIDGE_MAX_SANDBOX",
             ];
             return Object.fromEntries(keys.flatMap((key) =>
               le.get(key) != null && le.getFrom(key, ["process", "user-env"]) == null

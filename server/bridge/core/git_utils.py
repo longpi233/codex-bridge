@@ -86,6 +86,8 @@ def _git_fingerprint(cwd: str | None) -> dict[str, Any] | None:
                 idx += 1
 
         real_cwd = os.path.realpath(cwd)
+        untracked_total = len(untracked_paths)
+        untracked_checked = min(untracked_total, 512)
         for rel_b in sorted(untracked_paths)[:512]:
             rel = _decode_bytes(rel_b)
             h.update(b"\x01")
@@ -112,9 +114,55 @@ def _git_fingerprint(cwd: str | None) -> dict[str, Any] | None:
             except OSError:
                 h.update(b":missing")
 
-        return {
+        result: dict[str, Any] = {
             "head": _decode_bytes(head.stdout).strip(),
             "statusHash": h.hexdigest(),
+            "untrackedTotal": untracked_total,
+            "untrackedChecked": untracked_checked,
+            "partial": untracked_total > 512,
         }
+        return result
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def _apply_workspace_change_check(
+    result: dict[str, Any],
+    start_fp: dict[str, Any] | None,
+    cwd: str | None,
+    *,
+    fingerprint_fn: Any = None,
+    background: bool = False,
+) -> None:
+    """Annotate a review result with changed / partial / unknown / unchanged status."""
+    fp_fn = fingerprint_fn or _git_fingerprint
+    end_fp = fp_fn(cwd) if cwd else None
+    if start_fp is None or end_fp is None:
+        result["workspaceChangeCheck"] = "unknown"
+        result["workspaceChangeCheckNote"] = (
+            "Git workspace snapshot was unavailable before or after review; change status is unknown."
+        )
+        return
+    if end_fp.get("head") != start_fp.get("head") or end_fp.get("statusHash") != start_fp.get("statusHash"):
+        result["workspaceChangedDuringReview"] = True
+        result["workspaceChangeCheck"] = "changed"
+        msg = (
+            "Workspace HEAD or git status changed while background review was running."
+            if background
+            else "Workspace HEAD or git status changed during review."
+        )
+        warning = result.get("warning", "")
+        result["warning"] = f"{warning} {msg}".strip()
+        return
+    if start_fp.get("partial") or end_fp.get("partial"):
+        total = max(int(start_fp.get("untrackedTotal", 0)), int(end_fp.get("untrackedTotal", 0)))
+        checked = min(int(start_fp.get("untrackedChecked", 512)), int(end_fp.get("untrackedChecked", 512)))
+        result["workspaceChangedDuringReview"] = False
+        result["workspaceChangeCheck"] = "partial"
+        result["workspaceChangeCheckNote"] = (
+            f"No change detected in HEAD, tracked diffs, or the first {checked} of {total} untracked files; "
+            "remaining untracked files were not hashed."
+        )
+        return
+    result["workspaceChangedDuringReview"] = False
+    result["workspaceChangeCheck"] = "unchanged"
