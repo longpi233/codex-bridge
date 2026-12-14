@@ -5,10 +5,10 @@
   "logo": "assets/logo.png",
   "homepage": "https://github.com/longpi233/codex-bridge",
   "repository": "https://github.com/longpi233/codex-bridge",
-  "description": "Integrate OpenAI Codex CLI GPT models (e.g. gpt-6.2-sol, gpt-6.2-astra) into Antigravity for cross-model verification, subagent delegation, and live quota/reset-time-aware task routing.",
+  "description": "Integrate OpenAI Codex CLI GPT models into Antigravity for cross-model verification, subagent delegation, dynamic model discovery, and live quota/reset-time-aware task routing.",
   "suggestedPrompts": [
-    "Check my Codex account quota and reset time, then recommend which GPT model to use",
-    "Ask Codex (gpt-6.2-astra) to review and verify my recent code changes",
+    "Check my Codex account quota and reset time, then recommend which available GPT model to use",
+    "Ask Codex to review and verify my recent code changes using the best available model",
     "Delegate a read-only security and edge-case audit to the Codex worker subagent"
   ]
 }

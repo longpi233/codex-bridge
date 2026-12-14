@@ -209,7 +209,7 @@ class SubprocessProvider(BaseProvider):
             if not self.supports_effort:
                 raise ValueError(f"{self.display_name} does not support 'reasoning_effort'.")
         timeout = _resolve_timeout_seconds(args.get("timeout_seconds"), effort)
-        applied_effort = "max" if effort == "ultra" else effort
+        applied_effort = "max" if effort in ("ultra", "persistent") else effort
 
         requested_cwd = _validate_cwd(args.get("cwd"))
         requested_sandbox = args.get("sandbox")

@@ -176,8 +176,10 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "reasoning_effort": {
                     "type": "string",
-                    "enum": list(VALID_REASONING_EFFORTS),
-                    "description": "Reasoning effort override for this run.",
+                    "description": (
+                        "Reasoning effort override for this run (e.g., low, medium, high, xhigh, max, "
+                        "ultra, persistent; see codex_list_models for each model's supportedReasoningEfforts)."
+                    ),
                 },
                 "images": {
                     "type": "array",
@@ -218,7 +220,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": (
                         "Backend execution timeout in seconds (180-3600 for low/medium, 300-3600 for high+, "
                         "or 0 for no hard wall-clock limit; omit for defaults: 900s for low/medium, 1800s for "
-                        "high/xhigh/max/ultra). Do not pass small values like 30-120s."
+                        "high/xhigh/max/ultra/persistent). Do not pass small values like 30-120s."
                     ),
                 },
                 "background": {
@@ -263,8 +265,10 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "reasoning_effort": {
                     "type": "string",
-                    "enum": list(VALID_REASONING_EFFORTS),
-                    "description": "Reasoning effort (default: 'medium' unless 'profile' is set).",
+                    "description": (
+                        "Reasoning effort (default: 'medium' unless 'profile' is set; e.g., low, medium, "
+                        "high, xhigh, max, ultra, persistent — see codex_list_models)."
+                    ),
                 },
                 "uncommitted": {
                     "type": "boolean",
@@ -287,7 +291,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": (
                         "Backend execution timeout in seconds (180-3600 for low/medium, 300-3600 for high+, "
                         "or 0 for no hard wall-clock limit; omit for defaults: 900s for low/medium, 1800s for "
-                        "high/xhigh/max/ultra). Do not pass small values like 30-120s."
+                        "high/xhigh/max/ultra/persistent). Do not pass small values like 30-120s."
                     ),
                 },
                 "background": {

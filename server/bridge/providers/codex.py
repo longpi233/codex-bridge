@@ -7,6 +7,7 @@ import glob
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,7 +20,14 @@ from typing import Any, Callable
 from .. import CLIENT_INFO
 from .._compat import LegacyState
 from ..core import jobs
-from ..core.arguments import VALID_REASONING_EFFORTS, _as_bool, _resolve_timeout_seconds, _review_scope, _validate_cli_token
+from ..core.arguments import (
+    REASONING_EFFORT_TOKEN_RE,
+    VALID_REASONING_EFFORTS,
+    _as_bool,
+    _resolve_timeout_seconds,
+    _review_scope,
+    _validate_cli_token,
+)
 from ..core.encoding import _decode_bytes, _mask_account
 from ..core.git_utils import _apply_workspace_change_check, _git_fingerprint
 from ..core.jobs import _cancelled_result
@@ -39,6 +47,16 @@ from .common import RunProgress, _has_nonzero_usage, _windows_launcher, run_proc
 
 MAX_IMAGES_PER_CALL = 10
 codex_state = LegacyState(globals())
+
+_MODEL_CACHE_LOCK = threading.Lock()
+_LAST_MODELS_CACHE: list[dict[str, Any]] = []
+_DISCOVERED_EFFORTS: set[str] = set()
+_EFFORT_LADDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+_SLUG_SPLIT_RE = re.compile(r"[-_.\s/]+")
+_FLAGSHIP_SLUG_TOKENS = frozenset({"astra", "pro", "opus", "max"})
+_STANDARD_SLUG_TOKENS = frozenset({"sol", "sonnet", "codex"})
+_LIGHTWEIGHT_SLUG_TOKENS = frozenset({"mini", "nano", "luna", "flash", "haiku", "spark", "lite"})
+_SPECIALIST_SLUG_TOKENS = frozenset({"terra"})
 
 
 def _codex_home() -> str:
@@ -420,6 +438,366 @@ def _classify_windows(
     return (w1, w2)
 
 
+def _normalize_model_entry(raw: Any) -> dict[str, Any] | None:
+    """Normalize a model entry from live `model/list` or `models_cache.json`."""
+    if not isinstance(raw, dict):
+        return None
+    model_id = raw.get("id") or raw.get("model") or raw.get("slug")
+    if not isinstance(model_id, str) or not model_id.strip():
+        return None
+    model_id = model_id.strip()
+
+    raw_efforts = raw.get("supportedReasoningEfforts")
+    if raw_efforts is None:
+        raw_efforts = raw.get("supported_reasoning_levels")
+    efforts: list[str] = []
+    if isinstance(raw_efforts, list):
+        for item in raw_efforts:
+            if isinstance(item, str) and item.strip():
+                eff = item.strip()
+            elif isinstance(item, dict):
+                eff_val = item.get("reasoningEffort") or item.get("effort")
+                eff = eff_val.strip() if isinstance(eff_val, str) and eff_val.strip() else ""
+            else:
+                eff = ""
+            if eff and eff not in efforts:
+                efforts.append(eff)
+
+    default_effort = raw.get("defaultReasoningEffort")
+    if default_effort is None:
+        default_effort = raw.get("default_reasoning_level")
+    if not isinstance(default_effort, str) or not default_effort.strip():
+        default_effort = None
+    else:
+        default_effort = default_effort.strip()
+
+    hidden = bool(raw.get("hidden", False)) or raw.get("visibility") == "hide"
+    is_default = bool(raw.get("isDefault", raw.get("is_default", False)))
+
+    entry: dict[str, Any] = {
+        "id": model_id,
+        "displayName": raw.get("displayName") or raw.get("display_name"),
+        "description": raw.get("description"),
+        "defaultReasoningEffort": default_effort,
+        "supportedReasoningEfforts": efforts,
+        "hidden": hidden,
+        "isDefault": is_default,
+    }
+    upgrade = raw.get("upgrade")
+    if isinstance(upgrade, str) and upgrade.strip():
+        entry["upgrade"] = upgrade.strip()
+    return entry
+
+
+def _record_discovered_models(models: list[dict[str, Any]], *, update_cache: bool = True) -> None:
+    """Record discovered Codex models and supported reasoning efforts for dynamic routing."""
+    discovered: set[str] = set()
+    visible: list[dict[str, Any]] = []
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        if not m.get("hidden", False):
+            visible.append(dict(m))
+        eff_default = m.get("defaultReasoningEffort")
+        if isinstance(eff_default, str) and REASONING_EFFORT_TOKEN_RE.fullmatch(eff_default):
+            discovered.add(eff_default)
+        for eff in m.get("supportedReasoningEfforts") or []:
+            if isinstance(eff, str) and REASONING_EFFORT_TOKEN_RE.fullmatch(eff):
+                discovered.add(eff)
+    with _MODEL_CACHE_LOCK:
+        _DISCOVERED_EFFORTS.update(discovered)
+        if update_cache and visible:
+            _LAST_MODELS_CACHE[:] = visible
+
+
+def _load_models_cache(*, include_hidden: bool = False) -> list[dict[str, Any]] | None:
+    """Load and normalize models from `$CODEX_HOME/models_cache.json`, ordered by priority."""
+    cache_path = os.path.join(_codex_home(), "models_cache.json")
+    if not os.path.exists(cache_path):
+        return None
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            data = json.load(f)
+        raw_models = data.get("models", data) if isinstance(data, dict) else data
+        if not isinstance(raw_models, list):
+            return None
+        indexed = [
+            (
+                float(m["priority"])
+                if isinstance(m.get("priority"), (int, float)) and not isinstance(m.get("priority"), bool)
+                else float("inf"),
+                idx,
+                m,
+            )
+            for idx, m in enumerate(raw_models)
+            if isinstance(m, dict)
+        ]
+        indexed.sort(key=lambda item: (item[0], item[1]))
+        normalized = [
+            norm for _, _, raw in indexed
+            if (norm := _normalize_model_entry(raw)) is not None
+        ]
+        _record_discovered_models(normalized, update_cache=False)
+        if not include_hidden:
+            return [m for m in normalized if not m.get("hidden", False)]
+        return normalized
+    except Exception:
+        return None
+
+
+def _get_cached_models() -> tuple[list[dict[str, Any]], str]:
+    """Return cached Codex models from memory or `$CODEX_HOME/models_cache.json` without spawning CLI."""
+    with _MODEL_CACHE_LOCK:
+        if _LAST_MODELS_CACHE:
+            return [dict(m) for m in _LAST_MODELS_CACHE], "memory-cache"
+    cached = _load_models_cache(include_hidden=False)
+    if cached:
+        return cached, "models_cache.json"
+    return [], ("env-default" if _default_model() else "unavailable")
+
+
+def _validate_codex_reasoning_effort(val: Any) -> str | None:
+    """Validate Codex reasoning effort against known values and dynamically discovered model efforts."""
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError("'reasoning_effort' must be a non-empty string.")
+    cleaned = val.strip()
+    with _MODEL_CACHE_LOCK:
+        known = set(VALID_REASONING_EFFORTS) | _DISCOVERED_EFFORTS
+    if cleaned in known:
+        return cleaned
+    if REASONING_EFFORT_TOKEN_RE.fullmatch(cleaned):
+        _load_models_cache(include_hidden=True)
+        with _MODEL_CACHE_LOCK:
+            known = set(VALID_REASONING_EFFORTS) | _DISCOVERED_EFFORTS
+        if cleaned in known:
+            return cleaned
+    ordered = list(VALID_REASONING_EFFORTS) + sorted(known - set(VALID_REASONING_EFFORTS))
+    raise ValueError(f"'reasoning_effort' must be one of {tuple(ordered)}.")
+
+
+def _collect_live_models_from_pages(
+    first_msg: dict[str, Any] | None,
+    *,
+    include_hidden: bool,
+    deadline: float,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Collect and normalize live models from `codex app-server` `model/list` (handling pagination)."""
+    all_raw: list[dict[str, Any]] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    truncated_reason: str | None = None
+    max_pages = 50
+
+    for page_idx in range(max_pages):
+        if page_idx == 0 and first_msg is not None:
+            msg = first_msg
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("model/list exceeded total timeout of 25.0s.")
+            params: dict[str, Any] = {"includeHidden": include_hidden}
+            if cursor:
+                params["cursor"] = cursor
+            batch = codex_state.APP_SERVER.call_batch([("model/list", params)], timeout=remaining)
+            if not isinstance(batch, list) or len(batch) != 1 or not isinstance(batch[0], dict):
+                raise RuntimeError("Unexpected response shape from model/list.")
+            msg = batch[0]
+        if "error" in msg:
+            raise RuntimeError(f"model/list error: {msg['error']}")
+        result = msg.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+            raise RuntimeError("Missing 'data' list in model/list response.")
+        all_raw.extend(m for m in result["data"] if isinstance(m, dict))
+        next_cursor = result.get("nextCursor")
+        if not next_cursor:
+            cursor = None
+            break
+        if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+            truncated_reason = f"Stopped model/list pagination on repeated or invalid cursor {next_cursor!r}."
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    else:
+        if cursor:
+            truncated_reason = f"Stopped model/list pagination after reaching page cap ({max_pages})."
+
+    normalized = [
+        norm for raw in all_raw
+        if (norm := _normalize_model_entry(raw)) is not None
+    ]
+    _record_discovered_models(normalized, update_cache=True)
+    if not include_hidden:
+        normalized = [m for m in normalized if not m.get("hidden", False)]
+    return normalized, truncated_reason
+
+
+def _select_routing_models(models: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Dynamically classify available models into flagship, standard, and lightweight routing roles."""
+    normalized: list[dict[str, Any]] = []
+    if isinstance(models, list):
+        for raw in models:
+            norm = _normalize_model_entry(raw)
+            if norm is not None:
+                normalized.append(norm)
+
+    visible = [m for m in normalized if not m.get("hidden", False)] or normalized
+    if not visible:
+        env_default = _default_model()
+        return {
+            "default": env_default,
+            "flagship": env_default,
+            "standard": env_default,
+            "lightweight": None,
+            "byId": {},
+        }
+
+    def _meta(m: dict[str, Any]) -> dict[str, Any]:
+        mid = m["id"]
+        desc = (m.get("description") or "").lower()
+        tokens = set(_SLUG_SPLIT_RE.split(mid.lower()))
+        is_legacy = (
+            bool(m.get("upgrade"))
+            or "legacy" in desc
+            or "previous generation" in desc
+            or "deprecated" in desc
+        )
+        is_lightweight = (
+            bool(tokens & _LIGHTWEIGHT_SLUG_TOKENS)
+            or any(k in desc for k in ("affordable", "easier tasks", "simpler tasks", "lightweight", "budget"))
+        )
+        is_specialist = (
+            (
+                bool(tokens & _SPECIALIST_SLUG_TOKENS)
+                or any(k in desc for k in ("visual understanding", "computer use", "image generation", "embedding"))
+            )
+            and "most capable" not in desc
+            and "coding and everyday" not in desc
+        )
+        is_flagship_hint = (
+            not is_lightweight
+            and (
+                bool(tokens & _FLAGSHIP_SLUG_TOKENS)
+                or any(k in desc for k in ("most capable", "flagship", "hardest", "complex coding", "deep reasoning"))
+            )
+        )
+        is_standard_hint = (
+            not is_lightweight
+            and not is_specialist
+            and (
+                bool(tokens & _STANDARD_SLUG_TOKENS)
+                or any(k in desc for k in ("go-to", "everyday", "balanced"))
+                or ("coding" in desc and not is_flagship_hint)
+            )
+        )
+        efforts = m.get("supportedReasoningEfforts") or []
+        return {
+            "entry": m,
+            "id": mid,
+            "desc": desc,
+            "is_legacy": is_legacy,
+            "is_lightweight": is_lightweight,
+            "is_specialist": is_specialist,
+            "is_flagship_hint": is_flagship_hint,
+            "is_standard_hint": is_standard_hint,
+            "is_default": bool(m.get("isDefault", False)),
+            "effort_count": len(efforts),
+        }
+
+    metas = [_meta(m) for m in visible]
+    pool = [item for item in metas if not item["is_legacy"]] or metas
+    max_efforts = max((item["effort_count"] for item in pool), default=0)
+
+    default_item = next((item for item in visible if item.get("isDefault")), pool[0]["entry"])
+
+    def _flagship_key(idx_item: tuple[int, dict[str, Any]]) -> tuple[float, int]:
+        idx, item = idx_item
+        score = 0.0
+        if item["is_flagship_hint"]:
+            score += 3.0
+        if item["is_default"] and not item["is_lightweight"]:
+            score += 1.5
+        if max_efforts > 0 and item["effort_count"] == max_efforts and not item["is_lightweight"] and not item["is_specialist"]:
+            score += 1.0
+        if item["is_lightweight"]:
+            score -= 4.0
+        if item["is_specialist"]:
+            score -= 2.0
+        return (-score, idx)
+
+    flagship_item = min(enumerate(pool), key=_flagship_key)[1]
+
+    non_flagship_general = [
+        item for item in pool
+        if item["id"] != flagship_item["id"] and not item["is_specialist"]
+    ]
+    if (
+        flagship_item["is_standard_hint"]
+        and not flagship_item["is_flagship_hint"]
+        and all(item["is_lightweight"] for item in non_flagship_general)
+    ):
+        standard_item = flagship_item
+    elif non_flagship_general:
+        def _standard_key(idx_item: tuple[int, dict[str, Any]]) -> tuple[float, int]:
+            idx, item = idx_item
+            score = 0.0
+            if item["is_standard_hint"]:
+                score += 3.0
+            if "fast" in item["desc"] and not item["is_lightweight"]:
+                score += 1.0
+            if item["is_lightweight"]:
+                score -= 2.0
+            return (-score, idx)
+
+        standard_item = min(enumerate(non_flagship_general), key=_standard_key)[1]
+    else:
+        standard_item = flagship_item
+
+    lightweight_item = next(
+        (
+            item for item in pool
+            if item["is_lightweight"] and item["id"] not in (flagship_item["id"], standard_item["id"])
+        ),
+        None,
+    )
+
+    return {
+        "default": default_item["id"],
+        "flagship": flagship_item["id"],
+        "standard": standard_item["id"],
+        "lightweight": lightweight_item["id"] if lightweight_item else None,
+        "byId": {m["id"]: m for m in normalized},
+    }
+
+
+def _pick_effort(desired: str, model_entry: dict[str, Any] | None) -> str:
+    """Clamp a desired reasoning effort to what the selected model actually supports."""
+    if not isinstance(model_entry, dict):
+        return desired
+    supported = [e for e in (model_entry.get("supportedReasoningEfforts") or []) if isinstance(e, str) and e]
+    if not supported or desired in supported:
+        return desired
+    ladder_index = {name: idx for idx, name in enumerate(_EFFORT_LADDER)}
+    if desired in ladder_index:
+        target = ladder_index[desired]
+        ranked = [
+            (abs(ladder_index[eff] - target), 0 if ladder_index[eff] <= target else 1, idx, eff)
+            for idx, eff in enumerate(supported)
+            if eff in ladder_index
+        ]
+        if ranked:
+            return min(ranked)[3]
+    default_eff = model_entry.get("defaultReasoningEffort")
+    if isinstance(default_eff, str) and default_eff in supported:
+        return default_eff
+    return supported[0]
+
+
+def _model_label(model_id: str | None) -> str:
+    return model_id if model_id else "the default Codex model"
+
+
 def _compute_recommendation(
     ordinary_allowed: bool | None,
     primary: dict[str, Any] | None,
@@ -427,8 +805,10 @@ def _compute_recommendation(
     *,
     credits: dict[str, Any] | None = None,
     account: dict[str, Any] | None = None,
+    models: list[dict[str, Any]] | None = None,
+    model_source: str | None = None,
 ) -> dict[str, Any]:
-    """Recommend model, reasoning effort, and diverse task strategies based on quota & reset pacing."""
+    """Recommend model, reasoning effort, and diverse task strategies based on quota, reset pacing, and live models."""
     p_rem = primary.get("remainingPercent") if primary else None
     p_mins = primary.get("minutesUntilReset") if primary else None
     p_dur = primary.get("windowDurationMins") if primary else 300
@@ -445,77 +825,166 @@ def _compute_recommendation(
         "note": "SurplusRatio > 1.0 means remaining quota % exceeds remaining time % in that window.",
     }
 
+    roles = _select_routing_models(models)
+    by_id: dict[str, dict[str, Any]] = roles["byId"]
+    flagship: str | None = roles["flagship"]
+    standard: str | None = roles["standard"]
+    lightweight: str | None = roles["lightweight"]
+    resolved_source = (
+        model_source
+        or ("provided" if models else ("env-default" if _default_model() else "unavailable"))
+    )
+    available_roles = {
+        k: v
+        for k, v in (
+            ("default", roles["default"]),
+            ("flagship", flagship),
+            ("standard", standard),
+            ("lightweight", lightweight),
+        )
+        if v
+    }
+
+    flagship_label = _model_label(flagship)
+    standard_label = _model_label(standard)
+    flagship_entry = by_id.get(flagship) if flagship else None
+    standard_entry = by_id.get(standard) if standard else None
+    lightweight_entry = by_id.get(lightweight) if lightweight else None
+    flagship_efforts = (flagship_entry.get("supportedReasoningEfforts") or []) if flagship_entry else []
+    deep_efforts_hint = "/".join(
+        e for e in ("high", "xhigh", "max", "ultra", "persistent")
+        if (not flagship_efforts or e in flagship_efforts)
+    ) or "high/xhigh"
+
+    def _build_rec(
+        *,
+        tier: str,
+        strategy: str,
+        allow_delegation: bool | None,
+        rec_model: str | None,
+        rec_effort: str | None,
+        alt_model: str | None = None,
+        alt_effort: str | None = None,
+        suggested: list[str],
+        avoid: list[str],
+        guidance: str,
+    ) -> dict[str, Any]:
+        rec_entry = by_id.get(rec_model) if rec_model else None
+        alt_entry = by_id.get(alt_model) if alt_model else None
+        final_rec_effort = _pick_effort(rec_effort, rec_entry) if rec_effort else None
+        final_alt_effort = _pick_effort(alt_effort, alt_entry) if (alt_model and alt_effort) else None
+
+        rec_out: dict[str, Any] = {
+            "tier": tier,
+            "strategy": strategy,
+            "allowDelegation": allow_delegation,
+            "recommendedModel": rec_model,
+            "recommendedReasoningEffort": final_rec_effort,
+        }
+        if alt_model and alt_model != rec_model:
+            rec_out["alternativeModel"] = alt_model
+            rec_out["alternativeReasoningEffort"] = final_alt_effort
+        rec_out["modelSelectionSource"] = resolved_source
+        if available_roles:
+            rec_out["availableModelRoles"] = available_roles
+        if rec_entry and rec_entry.get("supportedReasoningEfforts"):
+            rec_out["recommendedModelEfforts"] = list(rec_entry["supportedReasoningEfforts"])
+        rec_out["suggestedUseCases"] = suggested
+        rec_out["avoidUseCases"] = avoid
+        rec_out["pacingMetrics"] = pacing
+        rec_out["guidance"] = guidance
+        return rec_out
+
     if ordinary_allowed is False or (p_rem is not None and p_rem < 3) or (s_rem is not None and s_rem < 3):
-        return {
-            "tier": "exhausted",
-            "strategy": "wait_for_reset",
-            "allowDelegation": False,
-            "recommendedModel": None,
-            "recommendedReasoningEffort": None,
-            "suggestedUseCases": [
+        return _build_rec(
+            tier="exhausted",
+            strategy="wait_for_reset",
+            allow_delegation=False,
+            rec_model=None,
+            rec_effort=None,
+            suggested=[
                 "Handle verification locally in your main agent until the blocking window resets.",
                 "Optionally consume a RateLimitResetCredit in Codex if urgent.",
             ],
-            "avoidUseCases": ["All codex_exec / codex_review calls"],
-            "pacingMetrics": pacing,
-            "guidance": "Codex quota is exhausted (<3% or blocked). Do not delegate until reset.",
-        }
+            avoid=["All codex_exec / codex_review calls"],
+            guidance="Codex quota is exhausted (<3% or blocked). Do not delegate until reset.",
+        )
 
     if isinstance(credits, dict) and credits.get("unlimited") is True:
-        return {
-            "tier": "unlimited",
-            "strategy": "free_delegation",
-            "allowDelegation": True,
-            "recommendedModel": "gpt-6.2-astra",
-            "recommendedReasoningEffort": "high",
-            "alternativeModel": "gpt-6.2-sol",
-            "alternativeReasoningEffort": "medium",
-            "suggestedUseCases": [
-                "Deep architecture, security, and root-cause audits (gpt-6.2-astra, high/xhigh).",
+        rec_eff = _pick_effort("high", flagship_entry)
+        alt_eff = _pick_effort("medium", standard_entry)
+        alt_clause = (
+            f" or parallel tasks to {standard_label} ({alt_eff}/{_pick_effort('high', standard_entry)})"
+            if standard and standard != flagship
+            else ""
+        )
+        return _build_rec(
+            tier="unlimited",
+            strategy="free_delegation",
+            allow_delegation=True,
+            rec_model=flagship,
+            rec_effort=rec_eff,
+            alt_model=standard,
+            alt_effort=alt_eff,
+            suggested=[
+                f"Deep architecture, security, and root-cause audits ({flagship_label}, {deep_efforts_hint}).",
                 "Pre-commit / pre-merge codex_review and parallel background subtasks.",
             ],
-            "avoidUseCases": ["Trivial one-line questions that your main agent can answer directly."],
-            "pacingMetrics": pacing,
-            "guidance": (
+            avoid=["Trivial one-line questions that your main agent can answer directly."],
+            guidance=(
                 "Account has unlimited Codex credits. Freely delegate complex verification "
-                "to gpt-6.2-astra (high) or parallel tasks to gpt-6.2-sol (medium/high)."
+                f"to {flagship_label} ({rec_eff}){alt_clause}."
             ),
-        }
+        )
 
     if (primary is None and secondary is None) or (p_rem is None and s_rem is None):
         if isinstance(account, dict) and account.get("type") == "apiKey":
-            return {
-                "tier": "api_payg",
-                "strategy": "cost_aware_delegation",
-                "allowDelegation": True,
-                "recommendedModel": "gpt-6.2-sol",
-                "recommendedReasoningEffort": "medium",
-                "alternativeModel": "gpt-6.2-astra",
-                "alternativeReasoningEffort": "high",
-                "suggestedUseCases": [
-                    "Standard code reviews and bounded checks (gpt-6.2-sol, medium).",
-                    "Targeted gpt-6.2-astra (high) verification on complex or high-risk diffs.",
+            rec_eff = _pick_effort("medium", standard_entry)
+            alt_eff = _pick_effort("high", flagship_entry)
+            alt_line = (
+                f"Targeted {flagship_label} ({alt_eff}) verification on complex or high-risk diffs."
+                if flagship and flagship != standard
+                else f"Targeted {standard_label} ({alt_eff}) verification on complex or high-risk diffs."
+            )
+            alt_clause = (
+                f" and reserve {flagship_label} ({alt_eff}) for critical paths"
+                if flagship and flagship != standard
+                else f" and raise reasoning effort to {alt_eff} on critical paths"
+            )
+            return _build_rec(
+                tier="api_payg",
+                strategy="cost_aware_delegation",
+                allow_delegation=True,
+                rec_model=standard,
+                rec_effort=rec_eff,
+                alt_model=flagship,
+                alt_effort=alt_eff,
+                suggested=[
+                    f"Standard code reviews and bounded checks ({standard_label}, {rec_eff}).",
+                    alt_line,
                 ],
-                "avoidUseCases": ["Unbounded whole-repo scans without file targets (pay-as-you-go billing)."],
-                "pacingMetrics": pacing,
-                "guidance": (
+                avoid=["Unbounded whole-repo scans without file targets (pay-as-you-go billing)."],
+                guidance=(
                     "Account uses API-key pay-as-you-go billing with no rolling 5h/7d window limits. "
-                    "Default to gpt-6.2-sol (medium) and reserve gpt-6.2-astra (high) for critical paths."
+                    f"Default to {standard_label} ({rec_eff}){alt_clause}."
                 ),
-            }
-        return {
-            "tier": "unknown",
-            "strategy": "verify_quota_before_heavy_delegation",
-            "allowDelegation": None,
-            "recommendedModel": "gpt-6.2-sol",
-            "recommendedReasoningEffort": "low",
-            "suggestedUseCases": [
-                "Quota window data was unavailable; start with a small gpt-6.2-sol (low) check.",
+            )
+        rec_eff = _pick_effort("low", standard_entry)
+        alt_eff = _pick_effort("low", lightweight_entry) if lightweight else None
+        return _build_rec(
+            tier="unknown",
+            strategy="verify_quota_before_heavy_delegation",
+            allow_delegation=None,
+            rec_model=standard,
+            rec_effort=rec_eff,
+            alt_model=lightweight,
+            alt_effort=alt_eff,
+            suggested=[
+                f"Quota window data was unavailable; start with a small {standard_label} ({rec_eff}) check.",
             ],
-            "avoidUseCases": ["Heavy xhigh/max audits until quota status is confirmed."],
-            "pacingMetrics": pacing,
-            "guidance": "Rate-limit windows were missing from the response. Proceed conservatively.",
-        }
+            avoid=["Heavy xhigh/max/ultra/persistent audits until quota status is confirmed."],
+            guidance="Rate-limit windows were missing from the response. Proceed conservatively.",
+        )
 
     weekly_burn_opportunity = (
         s_rem is not None
@@ -537,28 +1006,30 @@ def _compute_recommendation(
             if weekly_burn_opportunity and s_mins is not None
             else f"5h reset is in {p_mins}m with {p_rem}% left."
         )
-        return {
-            "tier": "use_it_or_lose_it",
-            "strategy": "maximize_burn_before_reset",
-            "allowDelegation": True,
-            "recommendedModel": "gpt-6.2-astra",
-            "recommendedReasoningEffort": "xhigh",
-            "alternativeModel": "gpt-6.2-sol",
-            "alternativeReasoningEffort": "high",
-            "suggestedUseCases": [
-                "Deep module/repo architectural & security audits (gpt-6.2-astra, xhigh, background: true).",
+        rec_eff = _pick_effort("xhigh", flagship_entry)
+        alt_eff = _pick_effort("high", standard_entry)
+        alt_clause = f" or parallel {standard_label} ({alt_eff})" if standard and standard != flagship else ""
+        return _build_rec(
+            tier="use_it_or_lose_it",
+            strategy="maximize_burn_before_reset",
+            allow_delegation=True,
+            rec_model=flagship,
+            rec_effort=rec_eff,
+            alt_model=standard,
+            alt_effort=alt_eff,
+            suggested=[
+                f"Deep module/repo architectural & security audits ({flagship_label}, {deep_efforts_hint}, background: true).",
                 "Parallel background jobs across modules.",
                 "Thorough edge-case hunting, refactoring proposals, and test-suite generation.",
                 "Cross-model second opinions on every non-trivial change before reset.",
             ],
-            "avoidUseCases": ["Holding back unnecessarily — unused quota expires at reset."],
-            "pacingMetrics": pacing,
-            "guidance": (
+            avoid=["Holding back unnecessarily — unused quota expires at reset."],
+            guidance=(
                 f"Reset is approaching with surplus quota ({reason}) "
-                "Prefer generous, high-value delegation (gpt-6.2-astra high/xhigh or parallel gpt-6.2-sol) "
+                f"Prefer generous, high-value delegation ({flagship_label} {rec_eff}{alt_clause}) "
                 "to utilize remaining balance before it expires."
             ),
-        }
+        )
 
     effective_rem = min([v for v in (p_rem, s_rem) if v is not None], default=100.0)
 
@@ -569,26 +1040,32 @@ def _compute_recommendation(
             abundant_desc = f"Weekly 7d quota is abundant ({s_rem}% remaining; no 5h window limit)."
         else:
             abundant_desc = f"5h quota is abundant ({p_rem}% remaining; no 7d window limit)."
-        return {
-            "tier": "abundant",
-            "strategy": "free_delegation",
-            "allowDelegation": True,
-            "recommendedModel": "gpt-6.2-astra",
-            "recommendedReasoningEffort": "high",
-            "alternativeModel": "gpt-6.2-sol",
-            "alternativeReasoningEffort": "medium",
-            "suggestedUseCases": [
-                "Complex bug root-cause analysis and design verification (gpt-6.2-astra, high).",
+        rec_eff = _pick_effort("high", flagship_entry)
+        alt_eff = _pick_effort("medium", standard_entry)
+        alt_clause = (
+            f" or {standard_label} ({alt_eff}/{_pick_effort('high', standard_entry)}) for parallel subtasks"
+            if standard and standard != flagship
+            else ""
+        )
+        return _build_rec(
+            tier="abundant",
+            strategy="free_delegation",
+            allow_delegation=True,
+            rec_model=flagship,
+            rec_effort=rec_eff,
+            alt_model=standard,
+            alt_effort=alt_eff,
+            suggested=[
+                f"Complex bug root-cause analysis and design verification ({flagship_label}, {rec_eff}).",
                 "Pre-commit / pre-merge codex_review on feature diffs.",
-                "Bounded implementation subtasks via background codex_exec (gpt-6.2-sol, medium/high).",
+                f"Bounded implementation subtasks via background codex_exec ({standard_label}, {alt_eff}/{_pick_effort('high', standard_entry)}).",
             ],
-            "avoidUseCases": ["Trivial one-line questions that your main agent can answer directly."],
-            "pacingMetrics": pacing,
-            "guidance": (
+            avoid=["Trivial one-line questions that your main agent can answer directly."],
+            guidance=(
                 f"{abundant_desc} "
-                "Freely use gpt-6.2-astra (high) for deep verification or gpt-6.2-sol (medium/high) for parallel subtasks."
+                f"Freely use {flagship_label} ({rec_eff}) for deep verification{alt_clause}."
             ),
-        }
+        )
 
     if effective_rem >= 20:
         if (s_ratio is not None and s_ratio >= 1.2) or (p_mins is not None and p_mins <= 90 and (s_rem is None or s_rem >= 25)):
@@ -600,82 +1077,95 @@ def _compute_recommendation(
             elif s_mins is not None:
                 pacing_parts.append(f"7d resets in {round(s_mins / 60, 1)}h")
             pacing_summary = ", ".join(pacing_parts) or "favorable pacing"
-            return {
-                "tier": "moderate_surplus",
-                "strategy": "selective_deep_or_standard",
-                "allowDelegation": True,
-                "recommendedModel": "gpt-6.2-sol",
-                "recommendedReasoningEffort": "high",
-                "alternativeModel": "gpt-6.2-astra",
-                "alternativeReasoningEffort": "medium",
-                "suggestedUseCases": [
-                    "Focused codex_review on uncommitted changes (gpt-6.2-sol, high).",
-                    "Targeted gpt-6.2-astra (medium) audit on high-risk logic (auth, concurrency, data).",
+            rec_eff = _pick_effort("high", standard_entry)
+            alt_eff = _pick_effort("medium", flagship_entry)
+            alt_clause = (
+                f" or {flagship_label} ({alt_eff}) on critical paths"
+                if flagship and flagship != standard
+                else ""
+            )
+            return _build_rec(
+                tier="moderate_surplus",
+                strategy="selective_deep_or_standard",
+                allow_delegation=True,
+                rec_model=standard,
+                rec_effort=rec_eff,
+                alt_model=flagship,
+                alt_effort=alt_eff,
+                suggested=[
+                    f"Focused codex_review on uncommitted changes ({standard_label}, {rec_eff}).",
+                    f"Targeted {flagship_label} ({alt_eff}) audit on high-risk logic (auth, concurrency, data).",
                     "Generating or verifying edge-case unit tests for modified modules.",
                 ],
-                "avoidUseCases": ["Unbounded whole-repo sweeps without specific file targets."],
-                "pacingMetrics": pacing,
-                "guidance": (
+                avoid=["Unbounded whole-repo sweeps without specific file targets."],
+                guidance=(
                     "Quota is moderate (20-49%), but time-to-reset pacing is favorable "
                     f"({pacing_summary}). "
-                    "Use gpt-6.2-sol (high) for focused reviews or gpt-6.2-astra (medium) on critical paths."
+                    f"Use {standard_label} ({rec_eff}) for focused reviews{alt_clause}."
                 ),
-            }
-        return {
-            "tier": "moderate",
-            "strategy": "focused_verification",
-            "allowDelegation": True,
-            "recommendedModel": "gpt-6.2-sol",
-            "recommendedReasoningEffort": "medium",
-            "suggestedUseCases": [
-                "Single-module codex_review on specific diffs (gpt-6.2-sol, medium).",
+            )
+        rec_eff = _pick_effort("medium", standard_entry)
+        return _build_rec(
+            tier="moderate",
+            strategy="focused_verification",
+            allow_delegation=True,
+            rec_model=standard,
+            rec_effort=rec_eff,
+            suggested=[
+                f"Single-module codex_review on specific diffs ({standard_label}, {rec_eff}).",
                 "Focused verification of a concrete bug fix or API contract.",
             ],
-            "avoidUseCases": ["High-effort xhigh/max runs or broad multi-agent fan-outs."],
-            "pacingMetrics": pacing,
-            "guidance": (
-                "Quota is moderate (20-49% remaining). Use gpt-6.2-sol (medium) for focused "
+            avoid=["High-effort xhigh/max/ultra/persistent runs or broad multi-agent fan-outs."],
+            guidance=(
+                f"Quota is moderate (20-49% remaining). Use {standard_label} ({rec_eff}) for focused "
                 "verification, bug hunting, or single-module tasks."
             ),
-        }
+        )
 
     if p_rem is not None and p_rem < 20 and p_mins is not None and p_mins <= 60 and (s_rem is None or s_rem >= 25):
         s_note = f" while 7d quota is healthy ({s_rem}%)" if s_rem is not None else ""
-        return {
-            "tier": "conserve_5h_short_wait",
-            "strategy": "defer_heavy_until_5h_reset",
-            "allowDelegation": True,
-            "recommendedModel": "gpt-6.2-sol",
-            "recommendedReasoningEffort": "low",
-            "suggestedUseCases": [
-                "Tiny read-only sanity checks now (gpt-6.2-sol, low).",
-                f"Defer heavy gpt-6.2-astra reviews until 5h window resets in {p_mins}m.",
+        rec_eff = _pick_effort("low", standard_entry)
+        alt_eff = _pick_effort("low", lightweight_entry) if lightweight else None
+        return _build_rec(
+            tier="conserve_5h_short_wait",
+            strategy="defer_heavy_until_5h_reset",
+            allow_delegation=True,
+            rec_model=standard,
+            rec_effort=rec_eff,
+            alt_model=lightweight,
+            alt_effort=alt_eff,
+            suggested=[
+                f"Tiny read-only sanity checks now ({standard_label}, {rec_eff}).",
+                f"Defer heavy {flagship_label} reviews until 5h window resets in {p_mins}m.",
             ],
-            "avoidUseCases": ["Heavy audits before the imminent 5h reset."],
-            "pacingMetrics": pacing,
-            "guidance": (
+            avoid=["Heavy audits before the imminent 5h reset."],
+            guidance=(
                 f"5h quota is low ({p_rem}%), but resets in {p_mins}m{s_note}. "
                 "Do only tiny checks now and schedule heavy verification after the 5h reset."
             ),
-        }
+        )
 
-    return {
-        "tier": "conserve",
-        "strategy": "high_roi_only",
-        "allowDelegation": True,
-        "recommendedModel": "gpt-6.2-sol",
-        "recommendedReasoningEffort": "low",
-        "suggestedUseCases": [
-            "Concise, high-ROI sanity checks on critical diffs (gpt-6.2-sol, low).",
+    rec_eff = _pick_effort("low", standard_entry)
+    alt_eff = _pick_effort("low", lightweight_entry) if lightweight else None
+    alt_clause = f" (or {lightweight} at {alt_eff} for simpler checks)" if lightweight and lightweight != standard else ""
+    return _build_rec(
+        tier="conserve",
+        strategy="high_roi_only",
+        allow_delegation=True,
+        rec_model=standard,
+        rec_effort=rec_eff,
+        alt_model=lightweight,
+        alt_effort=alt_eff,
+        suggested=[
+            f"Concise, high-ROI sanity checks on critical diffs ({standard_label}, {rec_eff}).",
             "Targeted question on a specific function or error trace.",
         ],
-        "avoidUseCases": ["Broad codebase scans, xhigh/max reasoning, or multi-worker fan-outs."],
-        "pacingMetrics": pacing,
-        "guidance": (
+        avoid=["Broad codebase scans, xhigh/max/ultra/persistent reasoning, or multi-worker fan-outs."],
+        guidance=(
             "Quota is low (<20% remaining) with significant time until reset. "
-            "Restrict Codex to small, targeted read-only checks with gpt-6.2-sol (low)."
+            f"Restrict Codex to small, targeted read-only checks with {standard_label} ({rec_eff}){alt_clause}."
         ),
-    }
+    )
 
 
 def _safe_mtime(path: str) -> float:
@@ -729,7 +1219,13 @@ def _fallback_session_rate_limits() -> dict[str, Any] | None:
     return None
 
 
-def _build_session_fallback_quota(fallback: dict[str, Any], reason_msg: str) -> dict[str, Any]:
+def _build_session_fallback_quota(
+    fallback: dict[str, Any],
+    reason_msg: str,
+    *,
+    models: list[dict[str, Any]] | None = None,
+    model_source: str | None = None,
+) -> dict[str, Any]:
     rl = fallback["rateLimits"]
     primary, secondary = _classify_windows(rl.get("primary"), rl.get("secondary"))
     credits = rl.get("credits")
@@ -753,6 +1249,8 @@ def _build_session_fallback_quota(fallback: dict[str, Any], reason_msg: str) -> 
         )
     rec_primary = None if p_expired else primary
     rec_secondary = None if s_expired else secondary
+    if models is None:
+        models, model_source = _get_cached_models()
     return {
         "source": "session-fallback",
         "sessionFile": fallback["source"],
@@ -762,12 +1260,19 @@ def _build_session_fallback_quota(fallback: dict[str, Any], reason_msg: str) -> 
         "primary5hWindow": primary,
         "secondary7dWindow": secondary,
         "credits": credits,
-        "recommendation": _compute_recommendation(None, rec_primary, rec_secondary, credits=credits),
+        "recommendation": _compute_recommendation(
+            None,
+            rec_primary,
+            rec_secondary,
+            credits=credits,
+            models=models,
+            model_source=model_source,
+        ),
     }
 
 
 def tool_quota_status(args: dict[str, Any]) -> dict[str, Any]:
-    """Fetch live Codex account info, rate limits, reset times, and routing advice."""
+    """Fetch live Codex account info, rate limits, available models, reset times, and routing advice."""
     if not isinstance(args, dict):
         raise ValueError("Arguments must be an object.")
     try:
@@ -783,6 +1288,20 @@ def tool_quota_status(args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(rl_res, dict) or not isinstance(rl_res.get("rateLimits"), dict):
             raise RuntimeError("Missing rateLimits object in codex app-server response.")
 
+        # Best-effort live model discovery on the warm app-server; never fail quota status if model/list is slow.
+        live_models: list[dict[str, Any]] | None = None
+        model_source: str | None = None
+        try:
+            live_models, _ = _collect_live_models_from_pages(
+                None, include_hidden=False, deadline=time.monotonic() + 10.0
+            )
+            if live_models:
+                model_source = "codex-app-server-live"
+        except Exception:
+            live_models = None
+        if not live_models:
+            live_models, model_source = _get_cached_models()
+
         rl = rl_res["rateLimits"]
         primary, secondary = _classify_windows(rl.get("primary"), rl.get("secondary"))
         credits = rl.get("credits")
@@ -794,7 +1313,10 @@ def tool_quota_status(args: dict[str, Any]) -> dict[str, Any]:
             fallback = _fallback_session_rate_limits()
             if fallback:
                 fb_res = _build_session_fallback_quota(
-                    fallback, "Live rate-limit windows were missing."
+                    fallback,
+                    "Live rate-limit windows were missing.",
+                    models=live_models,
+                    model_source=model_source,
                 )
                 if fb_res["recommendation"]["tier"] != "unknown":
                     return fb_res
@@ -809,7 +1331,13 @@ def tool_quota_status(args: dict[str, Any]) -> dict[str, Any]:
                 "rateLimitReachedType": rl.get("rateLimitReachedType"),
                 "warning": "Rate-limit windows were missing from the live response.",
                 "recommendation": _compute_recommendation(
-                    ordinary_allowed, None, None, credits=credits, account=acc
+                    ordinary_allowed,
+                    None,
+                    None,
+                    credits=credits,
+                    account=acc,
+                    models=live_models,
+                    model_source=model_source,
                 ),
             }
 
@@ -823,10 +1351,17 @@ def tool_quota_status(args: dict[str, Any]) -> dict[str, Any]:
             "rateLimitResetCredits": rl_res.get("rateLimitResetCredits"),
             "rateLimitReachedType": rl.get("rateLimitReachedType"),
             "recommendation": _compute_recommendation(
-                ordinary_allowed, primary, secondary, credits=credits, account=acc
+                ordinary_allowed,
+                primary,
+                secondary,
+                credits=credits,
+                account=acc,
+                models=live_models,
+                model_source=model_source,
             ),
         }
     except TimeoutError as exc:
+        cached_models, cached_source = _get_cached_models()
         return {
             "source": "quota-unavailable",
             "timedOut": True,
@@ -834,13 +1369,19 @@ def tool_quota_status(args: dict[str, Any]) -> dict[str, Any]:
             "primary5hWindow": None,
             "secondary7dWindow": None,
             "credits": None,
-            "recommendation": _compute_recommendation(None, None, None),
+            "recommendation": _compute_recommendation(
+                None, None, None, models=cached_models, model_source=cached_source
+            ),
         }
     except Exception as exc:
+        cached_models, cached_source = _get_cached_models()
         fallback = _fallback_session_rate_limits()
         if fallback:
             return _build_session_fallback_quota(
-                fallback, f"Live app-server query failed: {exc}"
+                fallback,
+                f"Live app-server query failed: {exc}",
+                models=cached_models,
+                model_source=cached_source,
             )
         return {
             "source": "quota-unavailable",
@@ -848,7 +1389,9 @@ def tool_quota_status(args: dict[str, Any]) -> dict[str, Any]:
             "primary5hWindow": None,
             "secondary7dWindow": None,
             "credits": None,
-            "recommendation": _compute_recommendation(None, None, None),
+            "recommendation": _compute_recommendation(
+                None, None, None, models=cached_models, model_source=cached_source
+            ),
         }
 
 
@@ -858,83 +1401,23 @@ def tool_list_models(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Arguments must be an object.")
     include_hidden = _as_bool(args.get("include_hidden"), False, "include_hidden")
     try:
-        all_models: list[dict[str, Any]] = []
-        cursor: str | None = None
-        seen_cursors: set[str] = set()
-        truncated_reason: str | None = None
-        max_pages = 50
         deadline = time.monotonic() + 25.0
-        for _ in range(max_pages):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("model/list exceeded total timeout of 25.0s.")
-            params: dict[str, Any] = {"includeHidden": include_hidden}
-            if cursor:
-                params["cursor"] = cursor
-            (msg,) = codex_state.APP_SERVER.call_batch([("model/list", params)], timeout=remaining)
-            if "error" in msg:
-                raise RuntimeError(f"model/list error: {msg['error']}")
-            result = msg.get("result")
-            if not isinstance(result, dict) or not isinstance(result.get("data"), list):
-                raise RuntimeError("Missing 'data' list in model/list response.")
-            all_models.extend(result["data"])
-            next_cursor = result.get("nextCursor")
-            if not next_cursor:
-                cursor = None
-                break
-            if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
-                truncated_reason = f"Stopped model/list pagination on repeated or invalid cursor {next_cursor!r}."
-                break
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
-        else:
-            if cursor:
-                truncated_reason = f"Stopped model/list pagination after reaching page cap ({max_pages})."
-
-        if not include_hidden:
-            all_models = [m for m in all_models if not m.get("hidden", False)]
-        simplified = [
-            {
-                "id": m.get("id") or m.get("model"),
-                "displayName": m.get("displayName"),
-                "description": m.get("description"),
-                "defaultReasoningEffort": m.get("defaultReasoningEffort"),
-                "supportedReasoningEfforts": [
-                    e.get("reasoningEffort") for e in m.get("supportedReasoningEfforts", [])
-                ],
-                "hidden": bool(m.get("hidden", False)),
-            }
-            for m in all_models
-        ]
+        simplified, truncated_reason = _collect_live_models_from_pages(
+            None, include_hidden=include_hidden, deadline=deadline
+        )
         out: dict[str, Any] = {"source": "codex-app-server-live", "models": simplified}
         if truncated_reason:
             out["truncated"] = True
             out["warning"] = truncated_reason
         return out
     except Exception as exc:
-        cache_path = os.path.join(_codex_home(), "models_cache.json")
-        if os.path.exists(cache_path):
-            try:
-                with open(cache_path, encoding="utf-8") as f:
-                    data = json.load(f)
-                models = data.get("models", data) if isinstance(data, dict) else data
-                if not isinstance(models, list):
-                    raise ValueError("Invalid models_cache.json format")
-                return {
-                    "source": "models_cache.json",
-                    "warning": f"Live model/list failed: {exc}",
-                    "models": [
-                        {
-                            "id": m.get("slug") or m.get("id"),
-                            "displayName": m.get("display_name"),
-                            "description": m.get("description"),
-                        }
-                        for m in models
-                        if isinstance(m, dict) and (include_hidden or m.get("visibility") != "hide")
-                    ],
-                }
-            except Exception:
-                pass
+        cached = _load_models_cache(include_hidden=include_hidden)
+        if cached is not None:
+            return {
+                "source": "models_cache.json",
+                "warning": f"Live model/list failed: {exc}",
+                "models": cached,
+            }
         raise
 
 
@@ -1159,9 +1642,7 @@ def tool_exec(
     else:
         model = None if profile else _default_model()
 
-    reasoning_effort = args.get("reasoning_effort")
-    if reasoning_effort is not None and reasoning_effort not in VALID_REASONING_EFFORTS:
-        raise ValueError(f"'reasoning_effort' must be one of {VALID_REASONING_EFFORTS}.")
+    reasoning_effort = _validate_codex_reasoning_effort(args.get("reasoning_effort"))
 
     requested_cwd = _validate_cwd(args.get("cwd"), required=False)
 
@@ -1326,9 +1807,7 @@ def tool_review(
 
     reasoning_arg = args.get("reasoning_effort")
     if reasoning_arg is not None:
-        if reasoning_arg not in VALID_REASONING_EFFORTS:
-            raise ValueError(f"'reasoning_effort' must be one of {VALID_REASONING_EFFORTS}.")
-        reasoning_effort: str | None = reasoning_arg
+        reasoning_effort: str | None = _validate_codex_reasoning_effort(reasoning_arg)
     else:
         reasoning_effort = None if profile else "medium"
 

@@ -75,7 +75,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
     for command in (execute, review):
         command.add_argument("--model")
-        command.add_argument("--reasoning-effort", choices=VALID_REASONING_EFFORTS)
+        command.add_argument(
+            "--reasoning-effort",
+            help="Reasoning effort (e.g., low, medium, high, xhigh, max, ultra, persistent, or model-supported efforts).",
+        )
         command.add_argument("--profile")
         command.add_argument(
             "--timeout-seconds", type=int,

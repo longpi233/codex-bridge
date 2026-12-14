@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+LIGHT_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium"})
+REASONING_EFFORT_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
 def _as_bool(val: Any, default: bool, name: str) -> bool:
@@ -33,7 +36,7 @@ def _as_float(val: Any, default: float, name: str, minimum: float, maximum: floa
 
 def _resolve_timeout_seconds(val: Any, reasoning_effort: str | None) -> int:
     """Resolve timeout_seconds: 900s/1800s defaults, 180s/300s floors, up to 3600s, or 0 for no hard limit."""
-    is_heavy = reasoning_effort in ("high", "xhigh", "max", "ultra")
+    is_heavy = reasoning_effort is not None and reasoning_effort not in LIGHT_REASONING_EFFORTS
     if val is not None and not isinstance(val, bool) and val == 0:
         return 0
     if isinstance(val, (int, float)) and val < 0:

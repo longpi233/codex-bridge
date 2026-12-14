@@ -19,7 +19,7 @@ MAX_STDERR_BYTES = 65536
 
 _WIN_CMD_META_CHARS = frozenset("&|<>^%!\r\n\x00")
 _CODEX_BATCH_CONFIG = re.compile(
-    r'(?:model_reasoning_effort="(?:low|medium|high|xhigh|max|ultra)"'
+    r'(?:model_reasoning_effort="[a-z][a-z0-9_-]{0,31}"'
     r'|sandbox_mode="(?:read-only|workspace-write|danger-full-access)")'
 )
 

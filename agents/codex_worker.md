@@ -1,6 +1,6 @@
 ---
 name: codex_worker
-description: "Delegates verification, code review, or bounded implementation subtasks to OpenAI Codex CLI GPT models (e.g. gpt-6.2-sol, gpt-6.2-astra) with live quota and reset-time awareness."
+description: "Delegates verification, code review, or bounded implementation subtasks to OpenAI Codex CLI GPT models with dynamic model discovery, live quota, and reset-time awareness."
 tools:
   - call_mcp_tool
   - view_file
@@ -27,7 +27,8 @@ Use the MCP workflow below via `call_mcp_tool`. The parent agent can also use Pa
 2. **Route by quota & reset time**:
    - Inspect `recommendation.allowDelegation` and `recommendation.tier` (`unlimited`, `use_it_or_lose_it`, `abundant`, `moderate_surplus`, `moderate`, `api_payg`, `conserve_5h_short_wait`, `conserve`, `exhausted`, `unknown`).
    - If `allowDelegation` is `false` (`exhausted`, `<3%` or blocked), **do not** run `codex_exec` or `codex_review`. Immediately report the remaining quota and `resetsAtLocal` back to the parent agent.
-   - If the parent agent explicitly requested a specific model (e.g. `gpt-6.2-astra` or `gpt-6.2-sol`), honor it unless quota is `conserve` (`<20%`) or `exhausted` (`<3%`), in which case downgrade to `gpt-6.2-sol` (`low`) or report the constraint.
+   - Follow `recommendation.recommendedModel` / `alternativeModel` / `availableModelRoles` (dynamically populated from live available Codex models) and `recommendation.recommendedReasoningEffort`. Call `codex_list_models` if you need full model capabilities or `supportedReasoningEfforts`.
+   - If the parent agent explicitly requested a specific model, honor it unless quota is `conserve` (`<20%`) or `exhausted` (`<3%`), in which case downgrade to `recommendation.recommendedModel` (`low`) or report the constraint.
 3. **Smart polling, flexible timeouts, and self-directed pause**:
    - Antigravity enforces a default 3-minute (`180s`) per-call deadline on synchronous `call_mcp_tool` calls.
    - Pass `background: true` (plus a unique `request_id` per logical task if retrying) for any `codex_review`, workspace file inspection, or `medium`+ reasoning task (`background: true` `codex_exec` jobs default to `ephemeral: false` so they are resumable; `codex_review` is always `--ephemeral`).

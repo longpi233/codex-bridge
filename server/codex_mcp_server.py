@@ -75,12 +75,14 @@ _EXPORT_GROUPS = (
     )),
     (codex, (
         "APP_SERVER MAX_IMAGES_PER_CALL VALID_REASONING_EFFORTS _AppServerClient "
+        "_DISCOVERED_EFFORTS _LAST_MODELS_CACHE _MODEL_CACHE_LOCK "
         "_build_session_fallback_quota _classify_windows _codex_home _compute_recommendation "
         "_default_model _fallback_session_rate_limits _format_window _has_nonzero_usage "
-        "_launch_background_job _maybe_inject_npm_env _parse_timestamp_epoch "
-        "_resolve_codex_argv _resolve_codex_command _safe_mtime _summarize_activity_item "
-        "_surplus_ratio _validate_cli_token _validate_images _validate_profile tool_exec "
-        "tool_list_models tool_quota_status tool_review"
+        "_launch_background_job _load_models_cache _maybe_inject_npm_env _normalize_model_entry "
+        "_parse_timestamp_epoch _pick_effort _resolve_codex_argv _resolve_codex_command "
+        "_safe_mtime _select_routing_models _summarize_activity_item _surplus_ratio "
+        "_validate_cli_token _validate_codex_reasoning_effort _validate_images _validate_profile "
+        "tool_exec tool_list_models tool_quota_status tool_review"
     )),
     (mcp_stdio, (
         "CANCEL_EVENTS CANCEL_LOCK INITIALIZED_SESSION MCP_TASKS_PROTOCOL_VERSION "

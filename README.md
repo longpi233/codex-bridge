@@ -34,7 +34,7 @@
 
 ## Why Use codex-bridge
 
-- **Smart Quota and Reset-Time Routing**: Your main agent can query live 5-hour and 7-day Codex limits (`codex_quota_status`) before delegating, knowing when to go all-in with `gpt-6.2-astra` and when to conserve quota.
+- **Smart Quota, Dynamic Model & Reset-Time Routing**: Your main agent can query live 5-hour and 7-day Codex limits alongside available models (`codex_quota_status` / `codex_list_models`) before delegating, automatically recommending the latest flagship or everyday model and appropriate reasoning effort.
 - **Background MCP Jobs** run long analyses and reviews with `background: true` and collect results with `codex_job_status`.
 - **Native Background Shell** runs the bridge CLI outside the MCP call deadline, with completion notifications and zero polling in hosts that provide them.
 - **MCP `2025-11-25` Tasks** let compatible clients run `codex_exec` and `codex_review` as protocol-level tasks and collect their results asynchronously.
@@ -240,7 +240,7 @@ DSH supports `codex-bridge` as a native Cordis plugin bundle and automatically m
 Once installed, try asking your main agent:
 
 - *"Check my Codex quota and reset time, and recommend which GPT model and reasoning effort we should use."*
-- *"Ask Codex (`gpt-6.2-astra`) in read-only background mode to review my uncommitted changes for bugs and edge cases."*
+- *"Ask Codex in read-only background mode (using the recommended flagship model) to review my uncommitted changes for bugs and edge cases."*
 - *"Send this UI screenshot to Codex via `codex_exec` and check layout alignment against `src/App.tsx`."*
 
 ## CLI Usage

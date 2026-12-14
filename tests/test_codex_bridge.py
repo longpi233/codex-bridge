@@ -3338,12 +3338,281 @@ def run_live_codex():
         with open(fpath, "w", encoding="utf-8") as f:
             f.write("def add(a, b):\n    return a - b  # bug\n")
 
-        rev = mod.tool_review({"cwd": repo, "model": "gpt-6-luna", "reasoning_effort": "low", "uncommitted": True})
-        print("LIVE REVIEW EXIT:", rev["exitCode"], "MODE:", rev["reviewMode"], "PREVIEW:", rev["response"][:160].replace("\n", " "))
+        smoke_roles = q["recommendation"].get("availableModelRoles") or {}
+        smoke_model = smoke_roles.get("lightweight") or smoke_roles.get("standard") or q["recommendation"].get("recommendedModel")
+        rev_args = {"cwd": repo, "reasoning_effort": "low", "uncommitted": True}
+        if smoke_model:
+            rev_args["model"] = smoke_model
+        rev = mod.tool_review(rev_args)
+        print("LIVE REVIEW MODEL:", smoke_model, "EXIT:", rev["exitCode"], "MODE:", rev["reviewMode"], "PREVIEW:", rev["response"][:160].replace("\n", " "))
         assert rev["exitCode"] == 0, rev
 
     mod.APP_SERVER.close()
     print("LIVE CODEX SMOKE: ALL PASSED")
+
+
+def test_dynamic_model_routing_and_efforts():
+    """Verify dynamic model classification, effort clamping, persistent/future efforts, and resilient quota routing."""
+    with mod._MODEL_CACHE_LOCK:
+        saved_cache = list(mod._LAST_MODELS_CACHE)
+        saved_efforts = set(mod._DISCOVERED_EFFORTS)
+        mod._LAST_MODELS_CACHE.clear()
+        mod._DISCOVERED_EFFORTS.clear()
+
+    orig_call_batch = mod.APP_SERVER.call_batch
+    try:
+        # 1. Current Codex catalog (gpt-6.3-astra with persistent + gpt-6.2-sol + prev-gen + terra + luna)
+        live_catalog = [
+            {
+                "id": "gpt-6.3-astra",
+                "displayName": "GPT-6.3-Astra",
+                "description": "Our most capable and intuitive model.",
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+                ],
+                "hidden": False,
+                "isDefault": True,
+            },
+            {
+                "id": "gpt-6.2-sol",
+                "displayName": "GPT-6.2-Sol",
+                "description": "Fast, go-to model for coding and everyday work.",
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")
+                ],
+                "hidden": False,
+                "isDefault": False,
+            },
+            {
+                "id": "gpt-6.2-astra",
+                "displayName": "GPT-6.2-Astra",
+                "description": "Previous generation model for complex coding and professional work.",
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")
+                ],
+                "hidden": False,
+                "isDefault": False,
+            },
+            {
+                "id": "gpt-6.1-terra",
+                "displayName": "GPT-6.1 Terra",
+                "description": "Efficient model that excels at visual understanding and computer use.",
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")
+                ],
+                "hidden": False,
+                "isDefault": False,
+            },
+            {
+                "id": "gpt-6-luna",
+                "displayName": "GPT-6-Luna",
+                "description": "Fast and affordable model for easier tasks.",
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": e} for e in ("low", "medium", "high", "xhigh", "max")
+                ],
+                "hidden": False,
+                "isDefault": False,
+            },
+        ]
+
+        roles = mod._select_routing_models(live_catalog)
+        assert roles["default"] == "gpt-6.3-astra", roles
+        assert roles["flagship"] == "gpt-6.3-astra", roles
+        assert roles["standard"] == "gpt-6.2-sol", roles
+        assert roles["lightweight"] == "gpt-6-luna", roles
+
+        rec_abundant = mod._compute_recommendation(
+            True,
+            {"remainingPercent": 80, "minutesUntilReset": 200},
+            {"remainingPercent": 70, "minutesUntilReset": 4000},
+            models=live_catalog,
+            model_source="codex-app-server-live",
+        )
+        assert rec_abundant["tier"] == "abundant"
+        assert rec_abundant["recommendedModel"] == "gpt-6.3-astra", rec_abundant
+        assert rec_abundant["alternativeModel"] == "gpt-6.2-sol", rec_abundant
+        assert "persistent" in rec_abundant["recommendedModelEfforts"], rec_abundant
+        assert "gpt-6.3-astra" in rec_abundant["guidance"] and "gpt-6.2-astra" not in rec_abundant["guidance"]
+
+        rec_burn = mod._compute_recommendation(
+            True,
+            {"remainingPercent": 60, "minutesUntilReset": 30},
+            {"remainingPercent": 50, "minutesUntilReset": 3000},
+            models=live_catalog,
+            model_source="codex-app-server-live",
+        )
+        assert rec_burn["tier"] == "use_it_or_lose_it"
+        assert rec_burn["recommendedModel"] == "gpt-6.3-astra"
+        assert "persistent" in rec_burn["suggestedUseCases"][0]
+
+        rec_conserve = mod._compute_recommendation(
+            True,
+            {"remainingPercent": 10, "minutesUntilReset": 240},
+            {"remainingPercent": 10, "minutesUntilReset": 5000},
+            models=live_catalog,
+            model_source="codex-app-server-live",
+        )
+        assert rec_conserve["tier"] == "conserve"
+        assert rec_conserve["recommendedModel"] == "gpt-6.2-sol"
+        assert rec_conserve["alternativeModel"] == "gpt-6-luna"
+
+        # 2. Future catalog (gpt-6.4-astra + gpt-6.3-sol + gpt-6.3-astra upgraded)
+        future_catalog = [
+            {
+                "id": "gpt-6.4-astra",
+                "description": "Our most capable flagship model.",
+                "isDefault": True,
+                "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "persistent", "galactic"],
+            },
+            {
+                "id": "gpt-6.3-sol",
+                "description": "Fast, go-to model for coding and everyday work.",
+                "supportedReasoningEfforts": ["low", "medium", "high"],
+            },
+            {
+                "id": "gpt-6.3-astra",
+                "description": "Previous generation model.",
+                "upgrade": "gpt-6.4-astra",
+                "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "persistent"],
+            },
+        ]
+        future_roles = mod._select_routing_models(future_catalog)
+        assert future_roles["flagship"] == "gpt-6.4-astra" and future_roles["standard"] == "gpt-6.3-sol", future_roles
+
+        # 3. Effort clamping when a model only supports a subset
+        limited_catalog = [
+            {
+                "id": "custom-flagship",
+                "description": "Most capable coding model.",
+                "isDefault": True,
+                "supportedReasoningEfforts": ["medium", "high"],
+            },
+        ]
+        rec_clamped = mod._compute_recommendation(
+            True,
+            {"remainingPercent": 70, "minutesUntilReset": 30},
+            {"remainingPercent": 70, "minutesUntilReset": 4000},
+            models=limited_catalog,
+        )
+        assert rec_clamped["recommendedModel"] == "custom-flagship"
+        assert rec_clamped["recommendedReasoningEffort"] == "high", rec_clamped
+        assert "alternativeModel" not in rec_clamped
+
+        # 4. Empty/unavailable catalog never hardcodes gpt-6.2-* or prints "None"
+        rec_empty = mod._compute_recommendation(
+            True,
+            {"remainingPercent": 80, "minutesUntilReset": 200},
+            {"remainingPercent": 80, "minutesUntilReset": 4000},
+            models=[],
+        )
+        assert rec_empty["recommendedModel"] is None
+        assert rec_empty["modelSelectionSource"] == "unavailable"
+        assert "None" not in rec_empty["guidance"]
+        assert "gpt-6.2" not in rec_empty["guidance"]
+
+        # 5. persistent & dynamically discovered efforts + timeout + batch guard
+        assert "persistent" in mod.VALID_REASONING_EFFORTS
+        assert mod._validate_codex_reasoning_effort("persistent") == "persistent"
+        assert mod._resolve_timeout_seconds(None, "persistent") == 1800
+        assert mod._resolve_timeout_seconds(60, "persistent") == 300
+        if os.name == "nt":
+            mod._guard_win_batch_argv(
+                [r"C:\fake\codex.cmd", "exec", "-c", 'model_reasoning_effort="persistent"'],
+                codex_config=True,
+            )
+
+        # Register future effort via live model/list response and verify validation accepts it while rejecting typos
+        mod.APP_SERVER.call_batch = lambda reqs, timeout=15.0: [
+            {"result": {"data": future_catalog}}
+        ]
+        listed = mod.tool_list_models({})
+        assert listed["models"][0]["id"] == "gpt-6.4-astra" and listed["models"][0]["isDefault"] is True
+        assert mod._validate_codex_reasoning_effort("galactic") == "galactic"
+        try:
+            mod._validate_codex_reasoning_effort("meduim_typo")
+            raise AssertionError("Expected ValueError for unknown reasoning_effort typo")
+        except ValueError:
+            pass
+
+        # 6. tool_quota_status two-phase live path & resilience when model/list fails/times out
+        def _quota_and_live_models(reqs, timeout=15.0):
+            if reqs[0][0] == "account/read":
+                return [
+                    {"result": {"account": {"type": "chatgpt", "planType": "plus"}}},
+                    {"result": {"ordinaryUsageAllowed": True, "rateLimits": {
+                        "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": time.time() + 3600},
+                        "secondary": {"usedPercent": 20, "windowDurationMins": 10080, "resetsAt": time.time() + 86400 * 4},
+                    }}},
+                ]
+            return [{"result": {"data": live_catalog}}]
+
+        mod.APP_SERVER.call_batch = _quota_and_live_models
+        q_live = mod.tool_quota_status({})
+        assert q_live["source"] == "codex-app-server-live"
+        assert q_live["recommendation"]["recommendedModel"] == "gpt-6.3-astra", q_live
+        assert q_live["recommendation"]["modelSelectionSource"] == "codex-app-server-live", q_live
+
+        # If model/list times out, quota MUST still succeed using memory/file cache
+        def _quota_ok_models_timeout(reqs, timeout=15.0):
+            if reqs[0][0] == "account/read":
+                return _quota_and_live_models(reqs, timeout)
+            raise TimeoutError("model/list slow")
+
+        mod.APP_SERVER.call_batch = _quota_ok_models_timeout
+        q_resilient = mod.tool_quota_status({})
+        assert q_resilient["source"] == "codex-app-server-live"
+        assert q_resilient["recommendation"]["recommendedModel"] == "gpt-6.3-astra", q_resilient
+        assert q_resilient["recommendation"]["modelSelectionSource"] == "memory-cache", q_resilient
+
+        # Clear memory cache and verify models_cache.json fallback sorts by priority and parses efforts
+        with mod._MODEL_CACHE_LOCK:
+            mod._LAST_MODELS_CACHE.clear()
+        with tempfile.TemporaryDirectory() as cache_home:
+            cache_file = os.path.join(cache_home, "models_cache.json")
+            with open(cache_file, "w", encoding="utf-8") as cf:
+                json.dump({
+                    "models": [
+                        {
+                            "slug": "gpt-6.2-sol",
+                            "display_name": "GPT-6.2-Sol",
+                            "description": "Fast, go-to model for coding and everyday work.",
+                            "default_reasoning_level": "low",
+                            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}],
+                            "visibility": "list",
+                            "priority": 2,
+                        },
+                        {
+                            "slug": "gpt-6.3-astra",
+                            "display_name": "GPT-6.3-Astra",
+                            "description": "Our most capable and intuitive model.",
+                            "default_reasoning_level": "low",
+                            "supported_reasoning_levels": [
+                                {"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "persistent"}
+                            ],
+                            "visibility": "list",
+                            "priority": 1,
+                        },
+                    ]
+                }, cf)
+            with patch.dict(os.environ, {"CODEX_HOME": cache_home}):
+                q_cache = mod.tool_quota_status({})
+                assert q_cache["source"] == "codex-app-server-live"
+                assert q_cache["recommendation"]["recommendedModel"] == "gpt-6.3-astra", q_cache
+                assert q_cache["recommendation"]["modelSelectionSource"] == "models_cache.json", q_cache
+                assert "persistent" in q_cache["recommendation"]["recommendedModelEfforts"], q_cache
+    finally:
+        mod.APP_SERVER.call_batch = orig_call_batch
+        with mod._MODEL_CACHE_LOCK:
+            mod._LAST_MODELS_CACHE[:] = saved_cache
+            mod._DISCOVERED_EFFORTS.clear()
+            mod._DISCOVERED_EFFORTS.update(saved_efforts)
+
+    print("DYNAMIC MODEL ROUTING & EFFORTS: ALL PASSED")
 
 
 if __name__ == "__main__":
@@ -3369,5 +3638,6 @@ if __name__ == "__main__":
             test_cli_subcommands()
             test_multi_cli_providers()
             test_review_audit_fixes()
+            test_dynamic_model_routing_and_efforts()
     if args.live:
         run_live_codex()

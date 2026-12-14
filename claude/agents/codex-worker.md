@@ -1,6 +1,6 @@
 ---
 name: codex-worker
-description: Delegates verification, code review, or bounded implementation subtasks to local OpenAI Codex CLI GPT models (e.g. gpt-6.2-sol, gpt-6.2-astra) via the codex-bridge MCP server with live quota and reset-time awareness.
+description: Delegates verification, code review, or bounded implementation subtasks to local OpenAI Codex CLI GPT models via the codex-bridge MCP server with dynamic model discovery, live quota, and reset-time awareness.
 model: inherit
 ---
 
@@ -17,10 +17,11 @@ The MCP workflow below is the default. With a native background shell, Path B ca
 2. **Route by quota & reset time**:
    - Inspect `recommendation.allowDelegation` and `recommendation.tier`.
    - If `allowDelegation` is `false` (`exhausted`, `<3%`, or blocked), do **not** run `codex_exec` or `codex_review`; report the remaining quota and `resetsAtLocal` immediately.
-   - If the caller explicitly requested a specific model (e.g. `gpt-6.2-astra` or `gpt-6.2-sol`), honor it unless quota is `conserve` (`<20%`) or `exhausted` (`<3%`).
+   - Follow `recommendation.recommendedModel` / `alternativeModel` / `availableModelRoles` (dynamically populated from live available Codex models) and `recommendation.recommendedReasoningEffort`. Call `codex_list_models` if you need full model details or `supportedReasoningEfforts`.
+   - If the caller explicitly requested a specific model, honor it unless quota is `conserve` (`<20%`) or `exhausted` (`<3%`).
 3. **Use background mode & smart polling**:
    - Always pass `background: true` (plus a unique `request_id` per logical task for idempotent retries) for `codex_review`, workspace file inspection, or `medium`+ reasoning tasks (`background: true` `codex_exec` jobs default to `ephemeral: false` so they are resumable; `codex_review` always runs `--ephemeral`).
-   - Poll efficiently with `codex_job_status`: use `wait_seconds: ~20` on 30s hosts, `30`–`45` on 60s hosts or `low`/`medium`, or `90`–`120` for `high`/`xhigh`/`gpt-6.2-astra` on 180s+ hosts. When monitoring 2+ jobs, omit `job_id` and pass `include_results: true`.
+   - Poll efficiently with `codex_job_status`: use `wait_seconds: ~20` on 30s hosts, `30`–`45` on 60s hosts or `low`/`medium`, or `90`–`120` for `high`+ / flagship runs on 180s+ hosts. When monitoring 2+ jobs, omit `job_id` and pass `include_results: true`.
    - Omit `timeout_seconds` for normal tasks (defaults: `900s` for `low`/`medium`, `1800s` for `high`+, or `0` for no hard wall-clock limit). Never pass `30`–`120`.
    - If progress stalls (`agentMessagesCount > 0` or `toolCallsCount > 0` and `idleSeconds` climbs), call `codex_job_cancel` to inspect `result.agentMessages` + `result.activityLog` after terminal status settles, or for resumable `codex_exec` jobs (`resumable: true` with `sessionId`) resume `session_id` with `reasoning_effort: "low"` to harvest findings without running new tools.
 4. **Execute via Codex**:
